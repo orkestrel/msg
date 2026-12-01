@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { asciiBytes, buildEml, buildNestedMultipart, patchBytes } from './setup.js'
+import {
+	MatchingAttachment,
+	asciiBytes,
+	bigBlockSizeOf,
+	buildEml,
+	buildNestedMultipart,
+	patchBytes,
+	readByte,
+	readPayload,
+	toArrayBuffer,
+	withByteOffset,
+} from './setup.js'
 
 // `tests/setup.ts` is host-independent, so every contract it exports is reachable from the Node
 // environment this project runs in. Each case asserts what the consuming suites rely on and derives
@@ -128,5 +139,37 @@ describe('buildNestedMultipart', () => {
 
 		expect(first).not.toBe(second)
 		expect(first).toEqual(second)
+	})
+})
+
+describe('binary view and attachment helpers', () => {
+	it('constructs a MatchingAttachment with expected shape and exposes read helpers', () => {
+		const attachment = new MatchingAttachment()
+		expect(attachment.name).toBe('file.txt')
+		expect(attachment.mimeType).toBe('text/plain')
+		expect(Array.from(attachment.bytes)).toEqual([1, 2, 3, 4])
+
+		const sample = new Uint8Array([9, 8, 7])
+		expect(readPayload(sample)).toBe(sample)
+		expect(Array.from(readByte())).toEqual([1])
+	})
+
+	it('copies bytes into standalone ArrayBuffers, nonzero-offset views, and reads CFB block size', () => {
+		const bytes = new Uint8Array([0xaa, 0xbb, 0xcc])
+		const buf = toArrayBuffer(bytes)
+		expect(buf).toBeInstanceOf(ArrayBuffer)
+		expect(Array.from(new Uint8Array(buf))).toEqual([0xaa, 0xbb, 0xcc])
+
+		const shifted = withByteOffset(bytes, 5)
+		expect(shifted.byteOffset).toBe(5)
+		expect(Array.from(shifted)).toEqual([0xaa, 0xbb, 0xcc])
+
+		const standardHeader = new Uint8Array(64)
+		standardHeader[30] = 9
+		expect(bigBlockSizeOf(standardHeader)).toBe(512)
+
+		const largeHeader = new Uint8Array(64)
+		largeHeader[30] = 12
+		expect(bigBlockSizeOf(largeHeader)).toBe(4096)
 	})
 })

@@ -202,6 +202,22 @@ export function setup(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+export function tree(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'tree', color: 'magenta' },
+			include: ['tests/tree.test.ts'],
+			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
+			pool: 'threads',
+			isolate: false,
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 export function guides(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -262,6 +278,6 @@ export default defineConfig({
 	test: {
 		// Vitest 5.0.5 hands cached code to the module runner as bytes, which breaks stack mapping.
 		fsModuleCache: false,
-		projects: [srcCore, policy, config, setup, guides, distribution, probe],
+		projects: [srcCore, policy, config, setup, tree, guides, distribution, probe],
 	},
 })

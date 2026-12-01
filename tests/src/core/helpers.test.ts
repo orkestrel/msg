@@ -76,37 +76,37 @@ describe('encodeLossyUTF8 / decodeLossyUTF8', () => {
 		expect(Array.from(encodeLossyUTF8('😀'))).toEqual([0xf0, 0x9f, 0x98, 0x80])
 	})
 
-	it('decodeLossyUTF8 never throws on invalid bytes — yields U+FFFD', () => {
+	it('yields U+FFFD without throwing on invalid bytes in decodeLossyUTF8', () => {
 		expect(decodeLossyUTF8(new Uint8Array([0xff]))).toBe('\uFFFD')
 	})
 
-	it('decodeLossyUTF8 never throws on a truncated multibyte sequence', () => {
+	it('yields U+FFFD without throwing on a truncated multibyte sequence in decodeLossyUTF8', () => {
 		// 0xe2 announces a 3-byte sequence but only one continuation byte follows.
 		expect(decodeLossyUTF8(new Uint8Array([0xe2, 0x82]))).toBe('\uFFFD\uFFFD')
 	})
 
-	it('encodeLossyUTF8 encodes a lone (unpaired) surrogate as U+FFFD', () => {
+	it('encodes a lone unpaired surrogate as U+FFFD in encodeLossyUTF8', () => {
 		expect(Array.from(encodeLossyUTF8('\ud800'))).toEqual([0xef, 0xbf, 0xbd])
 	})
 
-	it('decodeLossyUTF8 rejects an overlong 2-byte encoding of NUL as U+FFFD', () => {
+	it('rejects an overlong 2-byte encoding of NUL as U+FFFD in decodeLossyUTF8', () => {
 		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0x80]))).toBe('\uFFFD')
 	})
 
-	it('decodeLossyUTF8 rejects an overlong 2-byte encoding of "<" (never decodes to it)', () => {
+	it('rejects an overlong 2-byte encoding of "<" in decodeLossyUTF8', () => {
 		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0xbc]))).not.toContain('<')
 		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0xbc]))).toBe('\uFFFD')
 	})
 
-	it('decodeLossyUTF8 rejects a surrogate code point as U+FFFD', () => {
+	it('rejects a surrogate code point as U+FFFD in decodeLossyUTF8', () => {
 		expect(decodeLossyUTF8(new Uint8Array([0xed, 0xa0, 0x80]))).toBe('\uFFFD')
 	})
 
-	it('decodeLossyUTF8 rejects an out-of-range code point (> U+10FFFF) as U+FFFD', () => {
+	it('rejects an out-of-range code point (> U+10FFFF) as U+FFFD in decodeLossyUTF8', () => {
 		expect(decodeLossyUTF8(new Uint8Array([0xf7, 0xbf, 0xbf, 0xbf]))).toBe('\uFFFD')
 	})
 
-	it('decodeLossyUTF8 still round-trips a valid mixed ASCII/multibyte string', () => {
+	it('round-trips a valid mixed ASCII/multibyte string in decodeLossyUTF8', () => {
 		const text = 'Hello café €100 😀'
 		expect(decodeLossyUTF8(encodeLossyUTF8(text))).toBe(text)
 	})

@@ -2,7 +2,26 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { captureError } from '@orkestrel/test'
-import { FIXTURES_ROOT, readFixture, WORKSPACE_ROOT } from './setupServer.js'
+import { readMatrix } from '@orkestrel/test/server'
+import {
+	FIXTURES_ROOT,
+	MATRIX_DIRECTORY,
+	MSG_AREAS,
+	MSG_BOUNDARIES,
+	MSG_CONDITIONS,
+	MSG_INPUT_FORMS,
+	MSG_SPOKEN_RULES,
+	WORKSPACE_ROOT,
+	appendMatrixConflict,
+	buildMatrixSubjects,
+	buildMsgSubject,
+	collectMsgCases,
+	dropMatrixRow,
+	readFixture,
+	replaceMatrixOutcome,
+	replaceMatrixRow,
+	replaceMatrixWhy,
+} from './setupServer.js'
 
 // `tests/setupServer.ts` is the one fixture loader the core suites read binary email
 // fixtures through, so each case asserts the contract those suites depend on and derives
@@ -55,5 +74,54 @@ describe('readFixture', () => {
 
 		expect(thrown).toBeInstanceOf(Error)
 		expect(String(thrown)).toContain('absent.msg')
+	})
+})
+
+describe('msg matrix server helpers', () => {
+	it('exposes matrix directory paths and frozen msg catalogs', () => {
+		expect(MATRIX_DIRECTORY).toContain('matrices')
+		expect(MSG_AREAS.length).toBe(7)
+		expect(MSG_INPUT_FORMS).toEqual(['raw', 'descriptor'])
+		expect(MSG_BOUNDARIES).toEqual(['constructor', 'result', 'helper'])
+		expect(MSG_CONDITIONS.length).toBe(32)
+		expect(MSG_SPOKEN_RULES.length).toBe(2)
+	})
+
+	it('clones and updates matrix rows cleanly across drop, replace, conflict, and subject helpers', () => {
+		const matrix = readMatrix(MATRIX_DIRECTORY, 'msg')
+		const dropped = dropMatrixRow(matrix, 'msg-1')
+		expect(dropped.rows.length).toBe(matrix.rows.length - 1)
+		expect(() => dropMatrixRow(matrix, 'missing-id')).toThrow('Missing matrix row: missing-id')
+
+		const replaced = replaceMatrixRow(matrix, 'msg-1', (row) => ({ ...row, why: 'Updated' }))
+		expect(replaced.rows.find((row) => row.id === 'msg-1')?.why).toBe('Updated')
+		expect(() => replaceMatrixRow(matrix, 'missing-id', (row) => row)).toThrow('Missing matrix row')
+
+		const altered = replaceMatrixOutcome(matrix, 'msg-1', 'errorCode', 'MALFORMED')
+		expect(
+			altered.rows
+				.find((row) => row.id === 'msg-1')
+				?.outcomes.find((outcome) => outcome.key === 'errorCode')?.value,
+		).toBe('MALFORMED')
+
+		const updatedWhy = replaceMatrixWhy(matrix, 'msg-1', 'Custom rationale')
+		expect(updatedWhy.rows.find((row) => row.id === 'msg-1')?.why).toBe('Custom rationale')
+
+		const conflicted = appendMatrixConflict(matrix, 'msg-1', 'errorCode', 'MALFORMED')
+		expect(conflicted.rows.length).toBe(matrix.rows.length + 1)
+		expect(() => appendMatrixConflict(matrix, 'missing-id', 'errorCode', 'MALFORMED')).toThrow(
+			'Missing matrix row',
+		)
+
+		expect(buildMatrixSubjects({ area: ['format', 'burn'], inputForm: ['raw'] })).toHaveLength(2)
+
+		const defaultSubject = buildMsgSubject({ area: 'header', condition: 'hugeBatCount' })
+		expect(defaultSubject.area).toBe('header')
+		expect(defaultSubject.inputForm).toBe('na')
+	})
+
+	it('collects real msg parser, burner, and MIME observation cases', () => {
+		const cases = collectMsgCases()
+		expect(cases.length).toBe(32)
 	})
 })
