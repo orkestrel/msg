@@ -1,6 +1,10 @@
 import {
+	appendMatrixConflict,
 	describeMatrixFinding,
+	dropMatrixRow,
 	filterMatrixDistinct,
+	replaceMatrixOutcome,
+	replaceMatrixWhy,
 	scanMatrix,
 	scanMatrixCases,
 	scanMatrixIdle,
@@ -16,12 +20,8 @@ import {
 	MSG_CONDITIONS,
 	MSG_INPUT_FORMS,
 	MSG_SPOKEN_RULES,
-	appendMatrixConflict,
 	buildMsgSubject,
 	collectMsgCases,
-	dropMatrixRow,
-	replaceMatrixOutcome,
-	replaceMatrixWhy,
 } from './setupServer.js'
 
 describe('the msg decision matrix', () => {
