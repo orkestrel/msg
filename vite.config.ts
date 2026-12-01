@@ -202,6 +202,23 @@ export function setup(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+export function guides(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'guides', color: 'green' },
+			include: ['tests/guides.test.ts'],
+			exclude: ['tests/src/**/*.test.ts', 'tests/app/**/*.test.ts', 'tests/setup.test.ts'],
+			setupFiles: ['./tests/setup.ts'],
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
+// The laws this package states about its own real tree.
+// Standalone Node proof; reads the tree without a build, install, or service.
 export function tree(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -211,21 +228,6 @@ export function tree(override?: UserConfig): UserConfig {
 			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
 			pool: 'threads',
 			isolate: false,
-			environment: 'node',
-			browser: { enabled: false },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
-export function guides(override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		test: {
-			name: { label: 'guides', color: 'green' },
-			include: ['tests/guides.test.ts'],
-			exclude: ['tests/src/**/*.test.ts', 'tests/app/**/*.test.ts', 'tests/setup.test.ts'],
-			setupFiles: ['./tests/setup.ts'],
 			environment: 'node',
 			browser: { enabled: false },
 		},
@@ -278,6 +280,6 @@ export default defineConfig({
 	test: {
 		// Vitest 5.0.5 hands cached code to the module runner as bytes, which breaks stack mapping.
 		fsModuleCache: false,
-		projects: [srcCore, policy, config, setup, tree, guides, distribution, probe],
+		projects: [srcCore, policy, config, setup, guides, tree, distribution, probe],
 	},
 })
