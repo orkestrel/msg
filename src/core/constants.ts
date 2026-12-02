@@ -96,7 +96,7 @@ export const MSG_HEADER_XBAT_COUNT_OFFSET = 0x48
 export const MSG_PROP_NO_INDEX = -1
 
 /**
- * Caps the recursion depth of the directory-tree traversal, guarding against a cyclic or hostile
+ * Caps the recursion depth of the directory-tree traversal, guarding against a cyclic or malformed
  * property chain (`64`).
  *
  * @remarks
@@ -197,7 +197,7 @@ export const MSG_FIELD_NAMES: Readonly<Record<string, string>> = Object.freeze({
 	'0039': 'clientSubmitTime',
 	'0070': 'conversationTopic',
 	'007d': 'headers',
-	'0c15': 'recipientRole',
+	'0c15': 'role',
 	'0c1a': 'senderName',
 	'0c1e': 'senderAddressType',
 	'0c1f': 'senderEmail',
@@ -467,7 +467,7 @@ export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([
  * Caps the multipart nesting depth `parseMIMEPart` accepts (50).
  *
  * @remarks
- * Guards against a pathological or hostile MIME tree driving unbounded recursion.
+ * Guards against a pathological or malformed MIME tree driving unbounded recursion.
  */
 export const MIME_MAX_DEPTH = 50
 

@@ -36,19 +36,27 @@ export type MSGRecipientRole = 'to' | 'cc' | 'bcc'
  * Represents a CFB directory entry describing a storage or stream in the compound file.
  *
  * @remarks
- * - `category` — the entry's object-category byte, mirroring the Compound File
- *   Binary object type field at directory-entry offset `0x42`; compare it
- *   against `MSG_CATEGORY_ROOT`, `MSG_CATEGORY_DIRECTORY`,
- *   `MSG_CATEGORY_DOCUMENT`, and `MSG_CATEGORY_UNALLOCATED`
+ * Projects fields from Microsoft `[MS-CFB]` §2.6.1 (`Compound File Directory Entry`):
+ * - `category` — the entry's object-category byte, mirroring the `[MS-CFB]`
+ *   `Object Type` field at directory-entry offset `0x42`; compare it against
+ *   `MSG_CATEGORY_ROOT`, `MSG_CATEGORY_DIRECTORY`, `MSG_CATEGORY_DOCUMENT`,
+ *   and `MSG_CATEGORY_UNALLOCATED`
+ * - `name` — decoded directory entry name
+ * - `previous` — mirrors `[MS-CFB]` `Left Sibling ID` (`0x44`)
+ * - `next` — mirrors `[MS-CFB]` `Right Sibling ID` (`0x48`)
+ * - `child` — mirrors `[MS-CFB]` `Child ID` (`0x4c`)
+ * - `start` — mirrors `[MS-CFB]` `Starting Sector Location` (`0x74`)
+ * - `size` — mirrors `[MS-CFB]` `Stream Size` (`0x78`)
+ * - `children` — resolved child directory entry indices
  */
 export interface MSGDirectoryEntry {
 	readonly category: number
 	readonly name: string
-	readonly previousProperty: number
-	readonly nextProperty: number
-	readonly childProperty: number
-	readonly startBlock: number
-	readonly sizeBlock: number
+	readonly previous: number
+	readonly next: number
+	readonly child: number
+	readonly start: number
+	readonly size: number
 	readonly children?: readonly number[]
 }
 
@@ -57,26 +65,33 @@ export interface MSGDirectoryEntry {
  * The extraction path writes each resolved field through `Object.assign`, then narrows the
  * accumulator to {@link MSGFieldData} at the public boundary.
  */
-export interface MSGMutableFieldData {
+export interface MSGFieldAccumulator {
 	readonly category: 'msg' | 'attachment' | 'recipient'
-	readonly attachments?: readonly MSGMutableFieldData[]
-	readonly recipients?: readonly MSGMutableFieldData[]
-	readonly innerMSGContent?: true
-	readonly innerMSGContentFields?: MSGMutableFieldData
-	readonly dataId?: number
-	readonly contentLength?: number
-	readonly folderId?: number
+	readonly attachments?: readonly MSGFieldAccumulator[]
+	readonly recipients?: readonly MSGFieldAccumulator[]
+	readonly embedded?: true
+	readonly nested?: MSGFieldAccumulator
+	readonly entry?: number
+	readonly length?: number
+	readonly folder?: number
 	readonly [key: string]: unknown
 }
 
 /**
  * Represents a resolved named property entry from the `__nameid_version1.0` storage.
+ *
+ * @remarks
+ * Projects fields from Microsoft `[MS-OXMSG]` §2.2.3.1.2 (`Entry Stream`):
+ * - `named` — `true` when the entry uses a string name (`Name/id` bit set); `false` for a numerical long ID
+ * - `name` — resolved string property name when `named` is `true`
+ * - `set` — property set GUID from the GUID stream (`GuidIndex`)
+ * - `lid` — numerical property long ID (`NameIdentifier`)
  */
 export interface MSGNameIdEntry {
-	readonly useName: boolean
+	readonly named: boolean
 	readonly name?: string
-	readonly propertySet?: string
-	readonly propertyLid?: number
+	readonly set?: string
+	readonly lid?: number
 }
 
 /**
@@ -85,15 +100,16 @@ export interface MSGNameIdEntry {
  * `children` indices.
  *
  * @remarks
- * - `category` — the entry's object-category byte, written to the Compound File
- *   Binary object type field at directory-entry offset `0x42`; supply
+ * - `category` — the entry's object-category byte, written to the `[MS-CFB]` §2.6.1
+ *   `Object Type` field at directory-entry offset `0x42`; supply
  *   `MSG_CATEGORY_ROOT`, `MSG_CATEGORY_DIRECTORY`, or `MSG_CATEGORY_DOCUMENT`
+ * - `provider` — optional callback supplying stream bytes for document entries
  */
 export interface MSGBurnerEntry {
 	readonly name: string
 	readonly category: number
 	readonly length: number
-	readonly binaryProvider?: () => Uint8Array
+	readonly provider?: () => Uint8Array
 	readonly children?: readonly number[]
 }
 
@@ -107,7 +123,7 @@ export interface MSGBurnerLiteEntry {
 	readonly left: number
 	readonly right: number
 	readonly child: number
-	readonly firstSector: number
+	readonly sector: number
 	readonly mini: boolean
 	readonly red: boolean
 }
@@ -117,23 +133,28 @@ export interface MSGBurnerLiteEntry {
  * recipient — across its email, recipient, attachment, contact, and appointment fields.
  *
  * @remarks
- * - `category` — discriminator: 'msg', 'attachment', or 'recipient'
- * - `subject` — message subject
- * - `senderName` — display name of the sender
- * - `senderEmail` — email address of the sender
- * - `body` — plain text body
- * - `headers` — transport message headers
- * - `bodyHTML` — HTML body (string)
- * - `html` — HTML body (binary)
- * - `compressedRTF` — compressed RTF body (binary)
- * - `attachments` — child attachment field data
- * - `recipients` — child recipient field data
- * - `innerMSGContent` — true if the attachment is an embedded .msg
- * - `innerMSGContentFields` — parsed fields of the embedded .msg
- * - `dataId` — internal CFBF entry index (for attachment binary access)
- * - `contentLength` — attachment binary length
- * - `folderId` — internal CFBF storage index (for embedded msg)
- * - `recipientRole` — recipient type: 'to', 'cc', or 'bcc'
+ * Property members such as `senderName` (`PidTagSenderName`), `senderAddressType`
+ * (`PidTagSenderAddressType`), `addressType` (`PidTagAddressType`), `attachmentHidden`
+ * (`PidTagAttachmentHidden`), and `appointmentStart` (`PidLidAppointmentStartWhole`) transliterate
+ * Microsoft `[MS-OXPROPS]` and `[MS-OXMSG]` property names in camelCase. Structural projection
+ * members:
+ * - `category` — discriminator: `'msg'`, `'attachment'`, or `'recipient'`
+ * - `subject` — message subject (`[MS-OXPROPS]` `PidTagSubject`)
+ * - `senderName` — display name of the sender (`[MS-OXPROPS]` `PidTagSenderName`)
+ * - `senderEmail` — email address of the sender (`[MS-OXPROPS]` `PidTagSenderEmailAddress`)
+ * - `body` — plain text body (`[MS-OXPROPS]` `PidTagBody`)
+ * - `headers` — transport message headers (`[MS-OXPROPS]` `PidTagTransportMessageHeaders`)
+ * - `bodyHTML` — HTML body as string (`[MS-OXPROPS]` `PidTagHtml`)
+ * - `html` — HTML body as binary (`[MS-OXPROPS]` `PidTagHtml`)
+ * - `compressedRTF` — compressed RTF body (`[MS-OXPROPS]` `PidTagRtfCompressed`)
+ * - `attachments` — child attachment field entries
+ * - `recipients` — child recipient field entries
+ * - `embedded` — `true` if the attachment is an embedded `.msg` (`[MS-OXMSG]` `0x3701000d`)
+ * - `nested` — parsed fields of the embedded `.msg`
+ * - `entry` — internal `[MS-CFB]` directory entry index (for attachment binary access)
+ * - `length` — attachment binary length
+ * - `folder` — internal `[MS-CFB]` directory storage index (for embedded `.msg`)
+ * - `role` — recipient role projected from `[MS-OXPROPS]` `PidTagRecipientType`: `'to'`, `'cc'`, or `'bcc'`
  */
 export interface MSGFieldData {
 	readonly category: 'msg' | 'attachment' | 'recipient'
@@ -170,7 +191,7 @@ export interface MSGFieldData {
 	readonly email?: string
 	readonly addressType?: string
 	readonly smtpAddress?: string
-	readonly recipientRole?: MSGRecipientRole
+	readonly role?: MSGRecipientRole
 	// attachment properties
 	readonly extension?: string
 	readonly fileNameShort?: string
@@ -178,11 +199,11 @@ export interface MSGFieldData {
 	readonly contentId?: string
 	readonly attachmentHidden?: boolean
 	readonly mimeType?: string
-	readonly contentLength?: number
-	readonly dataId?: number
-	readonly folderId?: number
-	readonly innerMSGContent?: true
-	readonly innerMSGContentFields?: MSGFieldData
+	readonly length?: number
+	readonly entry?: number
+	readonly folder?: number
+	readonly embedded?: true
+	readonly nested?: MSGFieldData
 	readonly attachments?: readonly MSGFieldData[]
 	readonly recipients?: readonly MSGFieldData[]
 	// contact properties
@@ -426,7 +447,7 @@ export interface MSGInterface {
 	 *
 	 * @remarks
 	 * An embedded `.msg` attachment reconstitutes its stored directory subtree; an ordinary
-	 * attachment reads its `dataId` stream directly.
+	 * attachment reads its `entry` stream directly.
 	 *
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content

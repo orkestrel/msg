@@ -446,7 +446,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 		{
 			name: '__substg1.0_37010102',
 			category: MSG_CATEGORY_DOCUMENT,
-			binaryProvider: readPayload.bind(undefined, miniPayload),
+			provider: readPayload.bind(undefined, miniPayload),
 			length: miniPayload.length,
 		},
 	])
@@ -477,7 +477,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 		{
 			name: '__substg1.0_37010102',
 			category: MSG_CATEGORY_DOCUMENT,
-			binaryProvider: readPayload.bind(undefined, regularPayload),
+			provider: readPayload.bind(undefined, regularPayload),
 			length: regularPayload.length,
 		},
 	])
@@ -500,7 +500,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 		{
 			name: '__substg1.0_0037001F',
 			category: MSG_CATEGORY_DOCUMENT,
-			binaryProvider: readPayload.bind(undefined, new Uint8Array([0x41, 0x00])),
+			provider: readPayload.bind(undefined, new Uint8Array([0x41, 0x00])),
 			length: 2,
 		},
 	])
@@ -585,7 +585,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 
 	const outerMsg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
 	const innerIdx = (outerMsg.fields?.attachments ?? []).findIndex(
-		(attachment) => attachment.innerMSGContent === true,
+		(attachment) => attachment.embedded === true,
 	)
 	const innerBytes = outerMsg.attachment(innerIdx).bytes
 	const innerView = new DataView(innerBytes.buffer, innerBytes.byteOffset, innerBytes.byteLength)
@@ -629,7 +629,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 			{
 				name: 'a'.repeat(MSG_BURNER_NAME_MAX + 1),
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readByte,
+				provider: readByte,
 				length: 1,
 			},
 		]),

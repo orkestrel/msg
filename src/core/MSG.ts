@@ -18,7 +18,7 @@ import type {
 	MSGAttachment,
 	MSGRecipientRole,
 	MSGDirectoryEntry,
-	MSGMutableFieldData,
+	MSGFieldAccumulator,
 	MSGNameIdEntry,
 	MSGBurnerEntry,
 	MSGSourceInterface,
@@ -255,19 +255,19 @@ export class MSG implements MSGInterface {
 		if (attach === undefined) {
 			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
 		}
-		if (attach.innerMSGContent === true && isNumber(attach.folderId)) {
+		if (attach.embedded === true && isNumber(attach.folder)) {
 			const name = isString(attach.name) ? attach.name : 'embedded'
-			const directory = this.#innerMSGDirectories[attach.folderId]
+			const directory = this.#innerMSGDirectories[attach.folder]
 			const content =
 				directory === undefined ? new Uint8Array(0) : this.#burnFolder(directory, true, true)
 			return { name: `${name}.msg`, bytes: content }
 		}
 
-		if (!isNumber(attach.dataId) || attach.dataId < 0 || attach.dataId >= this.#properties.length) {
+		if (!isNumber(attach.entry) || attach.entry < 0 || attach.entry >= this.#properties.length) {
 			throw new MSGError('RANGE', 'Attachment has no valid data reference', { index })
 		}
 
-		const entry = this.#properties[attach.dataId]
+		const entry = this.#properties[attach.entry]
 		if (entry === undefined) {
 			throw new MSGError('RANGE', 'Attachment has no valid data reference', { index })
 		}
@@ -493,7 +493,7 @@ export class MSG implements MSGInterface {
 		const nameBytes = this.#view.getUint16(offset + MSG_PROP_NAME_SIZE_OFFSET, true)
 		if (nameBytes < 2) return ''
 		// The fixed 64-byte CFB name field holds at most 32 UTF-16 units
-		// including the NUL terminator, so a hostile name-size field is
+		// including the NUL terminator, so an untrusted name-size field is
 		// clamped to that field's own capacity before it is ever read.
 		const charCount = Math.min(nameBytes / 2 - 1, MSG_BURNER_NAME_MAX)
 		return truncateAtNull(readUTF16String(this.#view, offset, charCount))
@@ -504,11 +504,11 @@ export class MSG implements MSGInterface {
 		return {
 			category: v.getUint8(offset + MSG_PROP_CATEGORY_OFFSET),
 			name: this.#readEntryName(offset),
-			previousProperty: v.getInt32(offset + MSG_PROP_PREVIOUS_PROPERTY_OFFSET, true),
-			nextProperty: v.getInt32(offset + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
-			childProperty: v.getInt32(offset + MSG_PROP_CHILD_PROPERTY_OFFSET, true),
-			startBlock: v.getInt32(offset + MSG_PROP_START_BLOCK_OFFSET, true),
-			sizeBlock: v.getInt32(offset + MSG_PROP_SIZE_OFFSET, true),
+			previous: v.getInt32(offset + MSG_PROP_PREVIOUS_PROPERTY_OFFSET, true),
+			next: v.getInt32(offset + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
+			child: v.getInt32(offset + MSG_PROP_CHILD_PROPERTY_OFFSET, true),
+			start: v.getInt32(offset + MSG_PROP_START_BLOCK_OFFSET, true),
+			size: v.getInt32(offset + MSG_PROP_SIZE_OFFSET, true),
 		}
 	}
 
@@ -548,11 +548,11 @@ export class MSG implements MSGInterface {
 					props.push({
 						category: entryCategory,
 						name: '',
-						previousProperty: -1,
-						nextProperty: -1,
-						childProperty: -1,
-						startBlock: 0,
-						sizeBlock: 0,
+						previous: -1,
+						next: -1,
+						child: -1,
+						start: 0,
+						size: 0,
 					})
 				}
 			}
@@ -573,7 +573,7 @@ export class MSG implements MSGInterface {
 		depth: number,
 	): void {
 		const node = props[nodeIndex]
-		if (node === undefined || node.childProperty === MSG_PROP_NO_INDEX) return
+		if (node === undefined || node.child === MSG_PROP_NO_INDEX) return
 
 		if (depth > MSG_MAX_HIERARCHY_DEPTH) {
 			throw new MSGError('CYCLE', 'Directory hierarchy nesting exceeds maximum depth', {
@@ -594,9 +594,9 @@ export class MSG implements MSGInterface {
 		visited.add(nodeIndex)
 		const children: number[] = []
 
-		const siblingVisited = new Set<number>([node.childProperty])
+		const siblingVisited = new Set<number>([node.child])
 		const stack: Array<{ readonly emit: boolean; readonly index: number }> = [
-			{ emit: false, index: node.childProperty },
+			{ emit: false, index: node.child },
 		]
 
 		while (stack.length > 0) {
@@ -611,30 +611,30 @@ export class MSG implements MSGInterface {
 				if (current.category === MSG_CATEGORY_DIRECTORY) {
 					this.#buildHierarchy(props, step.index, visited, depth + 1)
 				}
-				if (current.nextProperty !== MSG_PROP_NO_INDEX) {
-					if (siblingVisited.has(current.nextProperty)) {
+				if (current.next !== MSG_PROP_NO_INDEX) {
+					if (siblingVisited.has(current.next)) {
 						throw new MSGError(
 							'CYCLE',
-							`Directory sibling chain revisits property index ${current.nextProperty}`,
+							`Directory sibling chain revisits property index ${current.next}`,
 							{
-								index: current.nextProperty,
+								index: current.next,
 							},
 						)
 					}
-					siblingVisited.add(current.nextProperty)
-					stack.push({ emit: false, index: current.nextProperty })
+					siblingVisited.add(current.next)
+					stack.push({ emit: false, index: current.next })
 				}
 				stack.push({ emit: true, index: step.index })
-				if (current.previousProperty !== MSG_PROP_NO_INDEX) {
-					if (siblingVisited.has(current.previousProperty)) {
+				if (current.previous !== MSG_PROP_NO_INDEX) {
+					if (siblingVisited.has(current.previous)) {
 						throw new MSGError(
 							'CYCLE',
-							`Directory sibling chain revisits property index ${current.previousProperty}`,
-							{ index: current.previousProperty },
+							`Directory sibling chain revisits property index ${current.previous}`,
+							{ index: current.previous },
 						)
 					}
-					siblingVisited.add(current.previousProperty)
-					stack.push({ emit: false, index: current.previousProperty })
+					siblingVisited.add(current.previous)
+					stack.push({ emit: false, index: current.previous })
 				}
 			}
 		}
@@ -650,7 +650,7 @@ export class MSG implements MSGInterface {
 		const steps: Array<{ readonly sector: number; readonly next: number }> = []
 		const visited = new Set<number>()
 		while (true) {
-			const nextBlock = steps.at(-1)?.next ?? rootProp.startBlock
+			const nextBlock = steps.at(-1)?.next ?? rootProp.start
 			if (nextBlock === MSG_END_OF_CHAIN) break
 			this.#trackSector(visited, nextBlock, 'Big block', this.#totalSectors, 'total sector count')
 			steps.push({ sector: nextBlock, next: this.#nextBlock(nextBlock) })
@@ -679,7 +679,7 @@ export class MSG implements MSGInterface {
 	}
 
 	#readSmallChainData(entry: MSGDirectoryEntry, chain: number[]): Uint8Array {
-		const result = new Uint8Array(entry.sizeBlock)
+		const result = new Uint8Array(entry.size)
 		for (const [index, block] of chain.entries()) {
 			const idx = Math.min(index * MSG_MINI_SECTOR_SIZE, result.length)
 			const readLen = Math.min(result.length - idx, MSG_MINI_SECTOR_SIZE)
@@ -696,7 +696,7 @@ export class MSG implements MSGInterface {
 		// file's big-sector count, bounds a legitimate mini-stream chain
 		const capacity = this.#sbat.length * this.#bigBlockLength
 		while (true) {
-			const next = steps.at(-1)?.next ?? entry.startBlock
+			const next = steps.at(-1)?.next ?? entry.start
 			if (next === MSG_END_OF_CHAIN) break
 			if (next < 0 || next >= capacity) {
 				throw new MSGError('MALFORMED', `Small block index ${next} exceeds mini-FAT capacity`, {
@@ -711,19 +711,19 @@ export class MSG implements MSGInterface {
 	}
 
 	#readEntry(entry: MSGDirectoryEntry): Uint8Array {
-		if (entry.sizeBlock <= 0) return new Uint8Array(0)
-		if (entry.sizeBlock > this.#byteLength) {
+		if (entry.size <= 0) return new Uint8Array(0)
+		if (entry.size > this.#byteLength) {
 			throw new MSGError('MALFORMED', 'Directory entry size exceeds file bounds', {
-				sizeBlock: entry.sizeBlock,
+				size: entry.size,
 				byteLength: this.#byteLength,
 			})
 		}
 
-		if (entry.sizeBlock < MSG_MINI_STREAM_CUTOFF) {
+		if (entry.size < MSG_MINI_STREAM_CUTOFF) {
 			const chain = this.#smallBlockChain(entry)
 			if (chain.length === 1) {
-				const result = new Uint8Array(entry.sizeBlock)
-				this.#readSmallBlockData(entry.startBlock, entry.sizeBlock, result, 0)
+				const result = new Uint8Array(entry.size)
+				this.#readSmallBlockData(entry.start, entry.size, result, 0)
 				return result
 			} else if (chain.length > 1) {
 				return this.#readSmallChainData(entry, chain)
@@ -737,13 +737,13 @@ export class MSG implements MSGInterface {
 			readonly position: number
 			readonly bytes: Uint8Array
 		}> = []
-		const result = new Uint8Array(entry.sizeBlock)
+		const result = new Uint8Array(entry.size)
 		const visited = new Set<number>()
 
 		while (true) {
-			const nextBlock = steps.at(-1)?.next ?? entry.startBlock
+			const nextBlock = steps.at(-1)?.next ?? entry.start
 			const position = steps.length * this.#bigBlockSize
-			const remaining = entry.sizeBlock - position
+			const remaining = entry.size - position
 			if (remaining < 1) break
 			this.#trackSector(visited, nextBlock, 'Entry block', this.#totalSectors, 'total sector count')
 			const start = this.#blockOffset(nextBlock)
@@ -764,7 +764,7 @@ export class MSG implements MSGInterface {
 			throw new MSGError('MALFORMED', 'MSG file has no root directory entry')
 		}
 
-		const fields: MSGMutableFieldData = {
+		const fields: MSGFieldAccumulator = {
 			category: 'msg',
 			attachments: [],
 			recipients: [],
@@ -774,38 +774,38 @@ export class MSG implements MSGInterface {
 	}
 
 	// narrows an unknown-typed mutable field to a string
-	#string(mutable: MSGMutableFieldData, key: string): string | undefined {
+	#string(mutable: MSGFieldAccumulator, key: string): string | undefined {
 		const value = mutable[key]
 		return isString(value) ? value : undefined
 	}
 
 	// narrows an unknown-typed mutable field to a number
-	#number(mutable: MSGMutableFieldData, key: string): number | undefined {
+	#number(mutable: MSGFieldAccumulator, key: string): number | undefined {
 		const value = mutable[key]
 		return isNumber(value) ? value : undefined
 	}
 
 	// narrows an unknown-typed mutable field to a boolean
-	#boolean(mutable: MSGMutableFieldData, key: string): boolean | undefined {
+	#boolean(mutable: MSGFieldAccumulator, key: string): boolean | undefined {
 		const value = mutable[key]
 		return isBoolean(value) ? value : undefined
 	}
 
 	// narrows an unknown-typed mutable field to binary content
-	#binary(mutable: MSGMutableFieldData, key: string): Uint8Array | undefined {
+	#binary(mutable: MSGFieldAccumulator, key: string): Uint8Array | undefined {
 		const value = mutable[key]
 		return isUint8Array(value) ? value : undefined
 	}
 
 	// narrows an unknown-typed mutable field to a recipient role
-	#role(mutable: MSGMutableFieldData, key: string): MSGRecipientRole | undefined {
+	#role(mutable: MSGFieldAccumulator, key: string): MSGRecipientRole | undefined {
 		const value = mutable[key]
 		return value === 'to' || value === 'cc' || value === 'bcc' ? value : undefined
 	}
 
 	// builds the readonly public MSGFieldData explicitly, field by field,
 	// from the mutable accumulator - no type assertions
-	#toFieldData(mutable: MSGMutableFieldData): MSGFieldData {
+	#toFieldData(mutable: MSGFieldAccumulator): MSGFieldData {
 		const attachmentsSource = mutable.attachments
 		const attachments =
 			attachmentsSource === undefined
@@ -816,9 +816,8 @@ export class MSG implements MSGInterface {
 			recipientsSource === undefined
 				? undefined
 				: recipientsSource.map((entry) => this.#toFieldData(entry))
-		const innerSource = mutable.innerMSGContentFields
-		const innerMSGContentFields =
-			innerSource === undefined ? undefined : this.#toFieldData(innerSource)
+		const innerSource = mutable.nested
+		const nested = innerSource === undefined ? undefined : this.#toFieldData(innerSource)
 
 		const entries = [
 			// email properties
@@ -854,7 +853,7 @@ export class MSG implements MSGInterface {
 			['email', this.#string(mutable, 'email')],
 			['addressType', this.#string(mutable, 'addressType')],
 			['smtpAddress', this.#string(mutable, 'smtpAddress')],
-			['recipientRole', this.#role(mutable, 'recipientRole')],
+			['role', this.#role(mutable, 'role')],
 			// attachment properties
 			['extension', this.#string(mutable, 'extension')],
 			['fileNameShort', this.#string(mutable, 'fileNameShort')],
@@ -862,11 +861,11 @@ export class MSG implements MSGInterface {
 			['contentId', this.#string(mutable, 'contentId')],
 			['attachmentHidden', this.#boolean(mutable, 'attachmentHidden')],
 			['mimeType', this.#string(mutable, 'mimeType')],
-			['contentLength', mutable.contentLength],
-			['dataId', mutable.dataId],
-			['folderId', mutable.folderId],
-			['innerMSGContent', mutable.innerMSGContent],
-			['innerMSGContentFields', innerMSGContentFields],
+			['length', mutable.length],
+			['entry', mutable.entry],
+			['folder', mutable.folder],
+			['embedded', mutable.embedded],
+			['nested', nested],
 			['attachments', attachments],
 			['recipients', recipients],
 			// contact properties
@@ -942,7 +941,7 @@ export class MSG implements MSGInterface {
 
 	#processDirectory(
 		entry: MSGDirectoryEntry,
-		fields: MSGMutableFieldData,
+		fields: MSGFieldAccumulator,
 		headerSize: number,
 	): void {
 		const children = entry.children
@@ -978,16 +977,16 @@ export class MSG implements MSGInterface {
 	#processSubDirectory(
 		child: MSGDirectoryEntry,
 		childIndex: number,
-		fields: MSGMutableFieldData,
+		fields: MSGFieldAccumulator,
 	): void {
 		if (child.name.indexOf(MSG_PREFIX_ATTACHMENT) === 0) {
-			const attachmentField: MSGMutableFieldData = { category: 'attachment' }
+			const attachmentField: MSGFieldAccumulator = { category: 'attachment' }
 			Object.assign(fields, {
 				attachments: [...(fields.attachments ?? []), attachmentField],
 			})
 			this.#processDirectory(child, attachmentField, 8)
 		} else if (child.name.indexOf(MSG_PREFIX_RECIPIENT) === 0) {
-			const recipientField: MSGMutableFieldData = { category: 'recipient' }
+			const recipientField: MSGFieldAccumulator = { category: 'recipient' }
 			Object.assign(fields, {
 				recipients: [...(fields.recipients ?? []), recipientField],
 			})
@@ -997,16 +996,16 @@ export class MSG implements MSGInterface {
 		} else {
 			const fieldType = this.#getDirectoryFieldType(child)
 			if (fieldType === MSG_FIELD_DIR_TYPE_INNER_MSG) {
-				const innerFields: MSGMutableFieldData = {
+				const innerFields: MSGFieldAccumulator = {
 					category: 'msg',
 					attachments: [],
 					recipients: [],
 				}
 				this.#processDirectory(child, innerFields, 8)
 				Object.assign(fields, {
-					innerMSGContentFields: innerFields,
-					innerMSGContent: true,
-					folderId: childIndex,
+					nested: innerFields,
+					embedded: true,
+					folder: childIndex,
 				})
 				this.#innerMSGDirectories[childIndex] = child
 			}
@@ -1021,7 +1020,7 @@ export class MSG implements MSGInterface {
 	#processDocument(
 		entry: MSGDirectoryEntry,
 		entryIndex: number,
-		fields: MSGMutableFieldData,
+		fields: MSGFieldAccumulator,
 	): void {
 		const value = entry.name.substring(12).toLowerCase()
 		const fieldClass = value.substring(0, 4)
@@ -1029,8 +1028,8 @@ export class MSG implements MSGInterface {
 
 		if (fieldClass === MSG_FIELD_CLASS_ATTACHMENT_DATA) {
 			Object.assign(fields, {
-				dataId: entryIndex,
-				contentLength: entry.sizeBlock,
+				entry: entryIndex,
+				length: entry.size,
 			})
 			return
 		}
@@ -1042,7 +1041,7 @@ export class MSG implements MSGInterface {
 	#processPropertyStream(
 		entry: MSGDirectoryEntry,
 		headerSize: number,
-		fields: MSGMutableFieldData,
+		fields: MSGFieldAccumulator,
 	): void {
 		const bytes = this.#readEntry(entry)
 		if (bytes.length <= headerSize) return
@@ -1072,7 +1071,7 @@ export class MSG implements MSGInterface {
 		fieldClass: string,
 		fieldType: string,
 		bytes: Uint8Array,
-		fields: MSGMutableFieldData,
+		fields: MSGFieldAccumulator,
 		insideProps: boolean,
 	): void {
 		const fullTag = `${fieldClass}${fieldType}`
@@ -1082,10 +1081,10 @@ export class MSG implements MSGInterface {
 			isFiniteNumber(classValue) && classValue >= 0x8000
 				? this.#privatePidToKeyed[classValue]
 				: undefined
-		const resolved = keyed?.useName
+		const resolved = keyed?.named
 			? keyed.name
-			: keyed?.propertySet !== undefined && keyed.propertyLid !== undefined
-				? (this.#resolvePidLid(keyed.propertySet, keyed.propertyLid) ?? defaultKey)
+			: keyed?.set !== undefined && keyed.lid !== undefined
+				? (this.#resolvePidLid(keyed.set, keyed.lid) ?? defaultKey)
 				: defaultKey
 		const decodeAs = MSG_FIELD_TYPES[fieldType]
 		const decoded = this.#decodeValue(decodeAs, bytes)
@@ -1094,7 +1093,7 @@ export class MSG implements MSGInterface {
 				? undefined
 				: resolved
 		const value =
-			key === 'recipientRole' && isNumber(decoded)
+			key === 'role' && isNumber(decoded)
 				? decoded === MSG_MAPI_RECIPIENT_TO
 					? ('to' satisfies MSGRecipientRole)
 					: decoded === MSG_MAPI_RECIPIENT_CC
@@ -1126,10 +1125,10 @@ export class MSG implements MSGInterface {
 		return bytes
 	}
 
-	#resolvePidLid(propertySet: string, propertyLid: number): string | undefined {
-		const propertyNames = MSG_PIDLIDS[propertySet]
+	#resolvePidLid(set: string, lid: number): string | undefined {
+		const propertyNames = MSG_PIDLIDS[set]
 		if (propertyNames === undefined) return undefined
-		return propertyNames[propertyLid]
+		return propertyNames[lid]
 	}
 
 	// === Named Property ID Resolution (__nameid_version1.0)
@@ -1190,14 +1189,14 @@ export class MSG implements MSGInterface {
 					if (strOffset + 4 + numTextBytes <= stringTable.length) {
 						const name = readUTF16String(strView, strOffset + 4, charCount)
 						this.#privatePidToKeyed[0x8000 | propertyIndex] = {
-							useName: true,
+							named: true,
 							name,
 						}
 					}
 				}
 			} else {
 				const guidOffset = 16 * (guidIndex - 3)
-				const propertySet =
+				const set =
 					guidIndex === 1
 						? '00020328-0000-0000-c000-000000000046'
 						: guidIndex === 2
@@ -1206,11 +1205,11 @@ export class MSG implements MSGInterface {
 								? readMicrosoftUUID(guidTable, guidOffset)
 								: undefined
 
-				if (propertySet !== undefined) {
+				if (set !== undefined) {
 					this.#privatePidToKeyed[0x8000 | propertyIndex] = {
-						useName: false,
-						propertySet,
-						propertyLid: nameIdOrStringOffset,
+						named: false,
+						set,
+						lid: nameIdOrStringOffset,
 					}
 				}
 			}
@@ -1259,7 +1258,7 @@ export class MSG implements MSGInterface {
 			if (child === undefined || child.category !== MSG_CATEGORY_DOCUMENT) continue
 
 			const original = this.#readEntry.bind(this, child)
-			const size = child.sizeBlock
+			const size = child.size
 			const padded = padPropertyStream && child.name === '__properties_version1.0'
 			const provider = padded ? this.#readPaddedEntry.bind(this, child) : original
 			const length = padded ? size + 8 : size
@@ -1267,7 +1266,7 @@ export class MSG implements MSGInterface {
 			this.#appendBurnerEntry(entries, parentIndex, {
 				name: child.name,
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: provider,
+				provider,
 				length,
 			})
 		}

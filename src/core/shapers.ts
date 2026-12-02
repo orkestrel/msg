@@ -56,7 +56,7 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 		left: -1,
 		right: -1,
 		child: -1,
-		firstSector: 0,
+		sector: 0,
 		mini: entry.category === MSG_CATEGORY_DOCUMENT && entry.length < MSG_MINI_STREAM_CUTOFF,
 		red: false,
 	}))
@@ -204,7 +204,7 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 			offset + 1 === count ? MSG_END_OF_CHAIN : start + offset + 1,
 		)
 		largeSteps.push({
-			entry: { ...liteEntry, firstSector: empty ? MSG_END_OF_CHAIN : start },
+			entry: { ...liteEntry, sector: empty ? MSG_END_OF_CHAIN : start },
 			end: start + count,
 			sectors,
 		})
@@ -224,7 +224,7 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 			offset + 1 === count ? MSG_END_OF_CHAIN : start + offset + 1,
 		)
 		miniSteps.push({
-			entry: { ...liteEntry, firstSector: empty ? MSG_END_OF_CHAIN : start },
+			entry: { ...liteEntry, sector: empty ? MSG_END_OF_CHAIN : start },
 			end: start + count,
 			sectors,
 		})
@@ -248,7 +248,7 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 		throw new MSGError('BURN', 'Burner entry list must contain a root entry')
 	}
 	const allocated = miniEntries.map((entry, index) =>
-		index === 0 ? { ...rootLiteEntry, firstSector: firstMiniDataSector } : entry,
+		index === 0 ? { ...rootLiteEntry, sector: firstMiniDataSector } : entry,
 	)
 	const dataLinks = [...dataFat, ...miniFatLinks, ...miniDataLinks]
 	const capacity = MSG_BURNER_INTS_PER_SECTOR - 1
@@ -336,7 +336,7 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 		const length = index === 0 ? bytesMiniFat : liteEntry.entry.length
 		const firstSector =
 			length !== 0
-				? liteEntry.firstSector
+				? liteEntry.sector
 				: liteEntry.entry.category === MSG_CATEGORY_DIRECTORY
 					? 0
 					: MSG_END_OF_CHAIN
@@ -348,10 +348,10 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 		if (
 			liteEntry.entry.category === MSG_CATEGORY_DOCUMENT &&
 			!liteEntry.mini &&
-			liteEntry.entry.binaryProvider !== undefined
+			liteEntry.entry.provider !== undefined
 		) {
-			const stream = liteEntry.entry.binaryProvider()
-			bytes.set(stream, MSG_SECTOR_SIZE * (1 + liteEntry.firstSector))
+			const stream = liteEntry.entry.provider()
+			bytes.set(stream, MSG_SECTOR_SIZE * (1 + liteEntry.sector))
 		}
 	}
 
@@ -360,13 +360,12 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 			if (
 				liteEntry.entry.category === MSG_CATEGORY_DOCUMENT &&
 				liteEntry.mini &&
-				liteEntry.entry.binaryProvider !== undefined
+				liteEntry.entry.provider !== undefined
 			) {
-				const stream = liteEntry.entry.binaryProvider()
+				const stream = liteEntry.entry.provider()
 				bytes.set(
 					stream,
-					MSG_SECTOR_SIZE * (1 + firstMiniDataSector) +
-						MSG_MINI_SECTOR_SIZE * liteEntry.firstSector,
+					MSG_SECTOR_SIZE * (1 + firstMiniDataSector) + MSG_MINI_SECTOR_SIZE * liteEntry.sector,
 				)
 			}
 		}
@@ -416,11 +415,11 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
 
 	const recipients = fields.recipients ?? []
 	const to = recipients
-		.filter((r) => r.recipientRole === 'to')
+		.filter((r) => r.role === 'to')
 		.map((r) => formatEmailAddress(r.name, r.smtpAddress ?? r.email))
 		.filter((s) => s.length > 0)
 	const cc = recipients
-		.filter((r) => r.recipientRole === 'cc')
+		.filter((r) => r.role === 'cc')
 		.map((r) => formatEmailAddress(r.name, r.smtpAddress ?? r.email))
 		.filter((s) => s.length > 0)
 
@@ -433,7 +432,7 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
 	for (const [i, attachment] of attachmentFields.entries()) {
 		if (attachment === undefined) continue
 		if (attachment.attachmentHidden === true) continue
-		if (attachment.innerMSGContent === true) continue
+		if (attachment.embedded === true) continue
 		try {
 			const extracted = reader.attachment(i)
 			attachments.push({

@@ -100,9 +100,7 @@ describe('extractMessageFromMSG', () => {
 			senderName: 'Alice',
 			senderEmail: 'alice@example.com',
 			body: 'plain body',
-			recipients: [
-				{ category: 'recipient', name: 'Bob', email: 'bob@example.com', recipientRole: 'to' },
-			],
+			recipients: [{ category: 'recipient', name: 'Bob', email: 'bob@example.com', role: 'to' }],
 			attachments: [],
 		}
 		const message: EmailMessage = extractMessageFromMSG({

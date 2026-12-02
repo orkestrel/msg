@@ -196,18 +196,18 @@ describe('MSG — msgInMsg.msg exercises an embedded .msg attachment', () => {
 		const msg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
 		const attachments = msg.fields?.attachments ?? []
 
-		const inner = attachments.find((attachment) => attachment.innerMSGContent === true)
+		const inner = attachments.find((attachment) => attachment.embedded === true)
 		expect(inner).toBeDefined()
 		if (inner === undefined) throw new Error('expected an embedded MSG attachment')
 
-		expect(inner.innerMSGContentFields).toBeDefined()
-		expect(inner.innerMSGContentFields?.category).toBe('msg')
+		expect(inner.nested).toBeDefined()
+		expect(inner.nested?.category).toBe('msg')
 	})
 
 	it('reads the embedded .msg binary content as a valid CFB file via attachment()', () => {
 		const msg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
 		const attachments = msg.fields?.attachments ?? []
-		const innerIndex = attachments.findIndex((attachment) => attachment.innerMSGContent === true)
+		const innerIndex = attachments.findIndex((attachment) => attachment.embedded === true)
 		expect(innerIndex).toBeGreaterThanOrEqual(0)
 
 		const result = msg.attachment(innerIndex)
@@ -217,7 +217,7 @@ describe('MSG — msgInMsg.msg exercises an embedded .msg attachment', () => {
 		const innerMsg = new MSG(toArrayBuffer(result.bytes))
 		expect(innerMsg.fields?.category).toBe('msg')
 		const innerAttachment = requireValue(attachments[innerIndex])
-		expect(innerMsg.fields?.subject).toBe(innerAttachment.innerMSGContentFields?.subject)
+		expect(innerMsg.fields?.subject).toBe(innerAttachment.nested?.subject)
 	})
 })
 

@@ -76,7 +76,7 @@ describe('burnCFB — mini-stream cutoff boundary (round-trip)', () => {
 			{
 				name: '__substg1.0_37010102',
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readPayload.bind(undefined, payload),
+				provider: readPayload.bind(undefined, payload),
 				length: payload.length,
 			},
 		]
@@ -106,7 +106,7 @@ describe('burnCFB — mini-stream cutoff boundary (round-trip)', () => {
 			{
 				name: '__substg1.0_37010102',
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readPayload.bind(undefined, payload),
+				provider: readPayload.bind(undefined, payload),
 				length: payload.length,
 			},
 		]
@@ -153,7 +153,7 @@ describe('burnCFB — multiple children and directory ordering', () => {
 			entries.push({
 				name: '__substg1.0_37010102',
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readPayload.bind(undefined, payload),
+				provider: readPayload.bind(undefined, payload),
 				length: payload.length,
 			})
 		})
@@ -213,7 +213,7 @@ describe('burnCFB — directory name cap', () => {
 			{
 				name,
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readByte,
+				provider: readByte,
 				length: 1,
 			},
 		]
@@ -231,7 +231,7 @@ describe('burnCFB — directory name cap', () => {
 			{
 				name,
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readByte,
+				provider: readByte,
 				length: 1,
 			},
 		]
@@ -267,7 +267,7 @@ describe('burnCFB — structurally invalid entries (never a raw TypeError)', () 
 			{
 				name: oversized,
 				category: MSG_CATEGORY_DOCUMENT,
-				binaryProvider: readByte,
+				provider: readByte,
 				length: 1,
 			},
 		]

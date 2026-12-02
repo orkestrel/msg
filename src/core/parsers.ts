@@ -11,7 +11,7 @@ import { parseMIMEHeaders } from './helpers.js'
  *
  * @remarks
  * Line endings normalize to `\n` before processing, and the recursion cap guards against a
- * hostile or pathological multipart nesting cycle.
+ * malformed or pathological multipart nesting cycle.
  *
  * @param raw - Raw MIME text
  * @param depth - Current recursion depth (internal; callers omit this)
