@@ -55,8 +55,9 @@ import {
  *
  * @param entries - Flat entry list starting with Root Entry at index 0
  * @returns Complete CFB binary as Uint8Array
- * @throws {@link MSGError} with code `BURN` when the entry graph is invalid
- * or an entry name exceeds the {@link MSG_BURNER_NAME_MAX} UTF-16 code unit limit
+ * @throws {@link MSGError} with code `BURN` when the entry graph is invalid, an entry name exceeds
+ * the {@link MSG_BURNER_NAME_MAX} UTF-16 code unit limit, or an entry other than the root has a
+ * `length` past the 32-bit stream size field (4294967295 bytes)
  */
 export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 	const liteEntries: MSGBurnerLiteEntry[] = entries.map((entry) => ({
@@ -70,6 +71,15 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
 	}))
 	if (liteEntries[0] === undefined) {
 		throw new MSGError('BURN', 'Burner entry list must contain a root entry')
+	}
+	// a version 3 directory entry holds a stream's size in 32 bits; the root's records the mini stream
+	for (const [index, entry] of entries.entries()) {
+		if (index > 0 && entry.length > 0xffff_ffff) {
+			throw new MSGError('BURN', 'Entry length exceeds the 32-bit stream size field', {
+				index,
+				length: entry.length,
+			})
+		}
 	}
 
 	const directories = [0]

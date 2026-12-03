@@ -465,6 +465,18 @@ describe('burnCFB — structurally invalid entries (never a raw TypeError)', () 
 		expect(thrown instanceof TypeError).toBe(false)
 	})
 
+	it('throws MSGError(BURN) for a stream length the 32-bit size field cannot hold', () => {
+		const entries: MSGBurnerEntry[] = [
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: '__substg1.0_0037001F', category: MSG_CATEGORY_DOCUMENT, length: 2 ** 32 },
+		]
+
+		const thrown = captureError(() => burnCFB(entries))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('BURN')
+		expect(isMSGError(thrown) && thrown.context).toEqual({ index: 1, length: 2 ** 32 })
+	})
+
 	it('rejects a cyclic directory graph with MSGError(BURN)', () => {
 		const entries: MSGBurnerEntry[] = [
 			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },

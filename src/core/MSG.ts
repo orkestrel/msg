@@ -700,16 +700,21 @@ export class MSG implements MSGInterface {
 
 		const props = steps.flatMap((step) => step.entries)
 		if (props.length > 0) {
-			this.#buildHierarchy(props, 0, new Set<number>([0]), 0)
+			// marks sized by the entry count hold a directory past the host's 2^24-member set limit
+			const reached = new Uint8Array(props.length)
+			reached[0] = 1
+			this.#buildHierarchy(props, 0, reached, new Int32Array(props.length), 0)
 		}
 		return props
 	}
 
-	// `reached` holds every entry the walk has reached, the root included, so each entry is walked once
+	// `reached` marks every entry the walk has reached, the root included, so each entry is walked
+	// once; `named` marks an entry with 1 plus the index of the storage whose sibling tree names it
 	#buildHierarchy(
 		props: MSGDirectoryEntry[],
 		nodeIndex: number,
-		reached: Set<number>,
+		reached: Uint8Array,
+		named: Int32Array,
 		depth: number,
 	): void {
 		const node = props[nodeIndex]
@@ -723,8 +728,10 @@ export class MSG implements MSGInterface {
 		}
 		const children: number[] = []
 
-		// `reached` never holds an index past the directory, so this set refuses one named twice in one tree
-		const siblingVisited = new Set<number>([node.child])
+		// no mark holds an index past the directory, so this set refuses one named twice in one tree
+		const outside = new Set<number>()
+		const owner = nodeIndex + 1
+		this.#nameSibling(named, outside, owner, node.child)
 		const stack: Array<{ readonly emit: boolean; readonly index: number }> = [
 			{ emit: false, index: node.child },
 		]
@@ -738,19 +745,19 @@ export class MSG implements MSGInterface {
 			if (step.emit) {
 				children.push(step.index)
 			} else {
-				if (reached.has(step.index)) {
+				if (reached[step.index] === 1) {
 					throw new MSGError(
 						'CYCLE',
 						`Directory tree reaches property index ${step.index} twice; each entry belongs to one storage`,
 						{ index: step.index },
 					)
 				}
-				reached.add(step.index)
+				reached[step.index] = 1
 				if (current.category === MSG_CATEGORY_DIRECTORY) {
-					this.#buildHierarchy(props, step.index, reached, depth + 1)
+					this.#buildHierarchy(props, step.index, reached, named, depth + 1)
 				}
 				if (current.next !== MSG_PROP_NO_INDEX) {
-					if (siblingVisited.has(current.next)) {
+					if (this.#nameSibling(named, outside, owner, current.next)) {
 						throw new MSGError(
 							'CYCLE',
 							`Directory sibling chain revisits property index ${current.next}`,
@@ -759,19 +766,17 @@ export class MSG implements MSGInterface {
 							},
 						)
 					}
-					siblingVisited.add(current.next)
 					stack.push({ emit: false, index: current.next })
 				}
 				stack.push({ emit: true, index: step.index })
 				if (current.previous !== MSG_PROP_NO_INDEX) {
-					if (siblingVisited.has(current.previous)) {
+					if (this.#nameSibling(named, outside, owner, current.previous)) {
 						throw new MSGError(
 							'CYCLE',
 							`Directory sibling chain revisits property index ${current.previous}`,
 							{ index: current.previous },
 						)
 					}
-					siblingVisited.add(current.previous)
 					stack.push({ emit: false, index: current.previous })
 				}
 			}
@@ -783,6 +788,18 @@ export class MSG implements MSGInterface {
 				compareCFBName(props[left]?.name ?? '', props[right]?.name ?? ''),
 			),
 		}
+	}
+
+	// marks `index` named in the tree `owner` walks and answers whether that tree named it before
+	#nameSibling(named: Int32Array, outside: Set<number>, owner: number, index: number): boolean {
+		if (index >= 0 && index < named.length) {
+			const before = named[index] === owner
+			named[index] = owner
+			return before
+		}
+		const before = outside.has(index)
+		outside.add(index)
+		return before
 	}
 
 	// === Sector ownership (MS-CFB: each sector and mini sector belongs to one chain)
@@ -966,9 +983,8 @@ export class MSG implements MSGInterface {
 		const streams = children.filter(({ child }) => child.category === MSG_CATEGORY_DOCUMENT)
 		const storages = children.filter(({ child }) => child.category === MSG_CATEGORY_DIRECTORY)
 		const properties = streams.find(({ child }) => child.name === '__properties_version1.0')
-		const fixed =
-			properties === undefined ? [] : this.#readPropertyStream(properties.child, headerSize)
-		const codepage = fixed.find(([key]) => key === 'messageCodepage')?.[1]
+		const records = properties === undefined ? new Uint8Array(0) : this.#readEntry(properties.child)
+		const { fixed, codepage, embeds } = this.#foldPropertyStream(records, headerSize)
 		const label =
 			this.#options.encoding ?? (isNumber(codepage) ? resolveCodepage(codepage) : inherited)
 		const documents = streams.filter(({ child }) => child.name.startsWith(MSG_PREFIX_DOCUMENT))
@@ -982,10 +998,11 @@ export class MSG implements MSGInterface {
 			({ child }) => this.#readTag(child).slice(4) === MSG_FIELD_DIR_TYPE_INNER_MSG,
 		)
 		// PidTagAttachMethod afEmbeddedMessage (MS-OXCMSG § 2.2.2.9); afStorage shares the storage name
-		const embedded =
-			object !== undefined && fixed.some(([key, value]) => key === 'attachMethod' && value === 5)
+		const embedded = object !== undefined && embeds
+		// a value stream's pair follows the property stream's, so it wins a name both carry
 		return {
-			...Object.fromEntries([...fixed, ...values]),
+			...fixed,
+			...Object.fromEntries(values),
 			category,
 			...(category === 'msg'
 				? {
@@ -1182,29 +1199,48 @@ export class MSG implements MSGInterface {
 			.toLowerCase()
 	}
 
-	// fixed-size values only: a variable-size value lives in its own stream
-	#readPropertyStream(
-		entry: MSGDirectoryEntry,
+	// one pass: the first messageCodepage record names the codepage, an attachMethod record of 5
+	// marks an embedded message, and the last record that carries a name keys it
+	#foldPropertyStream(
+		bytes: Uint8Array,
 		headerSize: number,
-	): ReadonlyArray<readonly [string, unknown]> {
-		const bytes = this.#readEntry(entry)
+	): {
+		readonly fixed: Record<string, unknown>
+		readonly codepage: unknown
+		readonly embeds: boolean
+	} {
 		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
-		const tags = Array.from(
-			{ length: Math.floor(Math.max(0, bytes.length - headerSize) / 16) },
-			(_, index) => view.getUint32(headerSize + index * 16, true),
+		const count = Math.floor(Math.max(0, bytes.length - headerSize) / 16)
+		const fixed = new Map<string, unknown>()
+		let codepage: unknown = undefined
+		let embeds = false
+		// an index loop reads each record in place, so no array holds one element per record
+		for (let index = 0; index < count; index++) {
+			const tag = view.getUint32(headerSize + index * 16, true)
+			if (tag === 0) break
+			for (const [key, value] of this.#readRecord(bytes, headerSize + index * 16, tag)) {
+				if (key === 'messageCodepage' && !fixed.has(key)) codepage = value
+				if (key === 'attachMethod' && value === 5) embeds = true
+				fixed.set(key, value)
+			}
+		}
+		return { fixed: Object.fromEntries(fixed), codepage, embeds }
+	}
+
+	// fixed-size values only: a variable-size value lives in its own stream
+	#readRecord(
+		bytes: Uint8Array,
+		offset: number,
+		tag: number,
+	): ReadonlyArray<readonly [string, unknown]> {
+		const hex = toHexLower(tag >>> 0, 8)
+		const decodeAs = MSG_FIELD_TYPES[hex.slice(4)]
+		if (decodeAs === 'string' || decodeAs === 'unicode' || decodeAs === 'binary') return []
+		return this.#decodePair(
+			tag,
+			hex,
+			this.#decodeValue(decodeAs, bytes.subarray(offset + 8, offset + 16)),
 		)
-		const end = tags.indexOf(0)
-		return tags.slice(0, end === -1 ? tags.length : end).flatMap((tag, index) => {
-			const hex = toHexLower(tag >>> 0, 8)
-			const decodeAs = MSG_FIELD_TYPES[hex.slice(4)]
-			if (decodeAs === 'string' || decodeAs === 'unicode' || decodeAs === 'binary') return []
-			const offset = headerSize + index * 16 + 8
-			return this.#decodePair(
-				tag,
-				hex,
-				this.#decodeValue(decodeAs, bytes.subarray(offset, offset + 8)),
-			)
-		})
 	}
 
 	#readDocument(
@@ -1289,17 +1325,23 @@ export class MSG implements MSGInterface {
 		const guidTable = this.#readEntry(guids)
 		const entryTable = this.#readEntry(entries)
 		const view = new DataView(entryTable.buffer, entryTable.byteOffset, entryTable.length)
+		// the 15-bit GUID index names at most 32768 sets, the first three fixed, so no later GUID is read
 		const sets = [
 			undefined,
 			'00020328-0000-0000-c000-000000000046',
 			'00020329-0000-0000-c000-000000000046',
-			...Array.from({ length: Math.floor(guidTable.length / 16) }, (_, index) =>
-				readMicrosoftUUID(guidTable, 16 * index),
+			...Array.from(
+				{ length: Math.min(Math.floor(guidTable.length / 16), 2 ** 15 - 3) },
+				(_, index) => readMicrosoftUUID(guidTable, 16 * index),
 			),
 		]
+		// a view as long as the entry count iterates the entry indexes with no array of them
 		return new Map(
-			Array.from({ length: Math.floor(entryTable.length / 8) }, (_, index) => index * 8).flatMap(
-				(offset) => {
+			entryTable
+				.subarray(0, Math.floor(entryTable.length / 8))
+				.keys()
+				.flatMap((index) => {
+					const offset = index * 8
 					const indexAndKind = view.getUint16(offset + 4, true)
 					// the low bit of the index-and-kind field marks a string name (MS-OXMSG § 2.2.3.1.2)
 					if ((indexAndKind & 1) !== 0) return []
@@ -1312,8 +1354,7 @@ export class MSG implements MSGInterface {
 									{ named: false, set, lid: view.getUint32(offset, true) },
 								] as const,
 							]
-				},
-			),
+				}),
 		)
 	}
 

@@ -1,6 +1,13 @@
 import type { MIMEPart } from '@src/core'
 import { describe, it, expect } from 'vitest'
-import { EML_MAX_BYTES, isMSGError, MIME_MAX_DEPTH, parseContentId, parseMIMEPart } from '@src/core'
+import {
+	EML_MAX_BYTES,
+	isMSGError,
+	MIME_MAX_DEPTH,
+	MIME_MAX_HEADER_BYTES,
+	parseContentId,
+	parseMIMEPart,
+} from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
 
@@ -253,6 +260,47 @@ describe('parseMIMEPart', () => {
 		const bytes = new Uint8Array(EML_MAX_BYTES)
 		bytes.set(asciiBytes('\r\n'))
 		expect(parseMIMEPart(bytes).body.length).toBe(EML_MAX_BYTES - 2)
+	})
+
+	// `Subject: ` and the field's CRLF take 11 of the header block's bytes.
+	it('throws MSGError RANGE for a header block one byte past MIME_MAX_HEADER_BYTES', () => {
+		const raw = buildEml([['Subject', 'a'.repeat(MIME_MAX_HEADER_BYTES - 10)]], 'Body')
+		const thrown = captureError(() => parseMIMEPart(raw))
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toEqual({
+			byteLength: MIME_MAX_HEADER_BYTES + 1,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	})
+
+	it('parses a header block at MIME_MAX_HEADER_BYTES and returns its whole value', () => {
+		const value = 'a'.repeat(MIME_MAX_HEADER_BYTES - 11)
+		const part = parseMIMEPart(buildEml([['Subject', value]], 'Body'))
+		expect(part.headers.get('subject')?.value).toBe(value)
+		expect(part.body).toEqual(asciiBytes('Body'))
+	})
+
+	it('parses a short header block whose body passes MIME_MAX_HEADER_BYTES', () => {
+		const part = parseMIMEPart(buildEml([['Subject', 'Hi']], 'a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+		expect(part.headers.get('subject')?.value).toBe('Hi')
+		expect(part.body.length).toBe(MIME_MAX_HEADER_BYTES + 1)
+	})
+
+	it('throws MSGError RANGE for a part with no blank line whose bytes pass MIME_MAX_HEADER_BYTES', () => {
+		const thrown = captureError(() =>
+			parseMIMEPart(asciiBytes(`Subject: ${'a'.repeat(MIME_MAX_HEADER_BYTES)}`)),
+		)
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context?.byteLength).toBe(MIME_MAX_HEADER_BYTES + 9)
+	})
+
+	it('throws MSGError RANGE for an enclosed message whose header block passes MIME_MAX_HEADER_BYTES', () => {
+		const inner = `Subject: ${'a'.repeat(MIME_MAX_HEADER_BYTES - 10)}\r\n\r\nBody`
+		const thrown = captureError(() =>
+			parseMIMEPart(buildEml([['Content-Type', 'message/rfc822']], inner)),
+		)
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context?.byteLength).toBe(MIME_MAX_HEADER_BYTES + 1)
 	})
 
 	it('splits at a boundary shaped like an encoded word, read literally (RFC 2047 § 5)', () => {

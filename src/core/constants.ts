@@ -503,7 +503,7 @@ export const RTF_MAX_DEPTH = 1024
  *
  * @remarks
  * An RTF body past this length reads as malformed, and both functions answer `undefined` for it.
- * The cap sits under the longest string a JavaScript host builds, and the decimal digits of
+ * The cap sits under {@link HOST_MAX_STRING_LENGTH}, and the decimal digits of
  * 16777216 distinct font numbers alone pass it, so a font table stays under the entries a host
  * `Map` holds.
  */
@@ -679,11 +679,31 @@ export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([
 export const MIME_MAX_DEPTH = 50
 
 /**
- * Caps the byte length `parseMIMEPart` accepts at the longest string V8 builds (536870888 code
- * units), the shortest such limit among the hosts msg supports.
+ * Holds the longest string V8 builds (536870888 code units), the shortest such limit among the
+ * hosts msg supports.
+ *
+ * @remarks
+ * `decodeText` refuses more bytes than this, and `readUTF16String` more code units, before the
+ * host decoder runs, because one byte can decode to one code unit.
+ */
+export const HOST_MAX_STRING_LENGTH = 536_870_888
+
+/**
+ * Caps the byte length `parseMIMEPart` accepts at {@link HOST_MAX_STRING_LENGTH} (536870888).
  *
  * @remarks
  * Every string the `.eml` parse decodes is no longer than the bytes it reads, so an input within
  * the cap never meets the host's string length limit.
  */
-export const EML_MAX_BYTES = 536_870_888
+export const EML_MAX_BYTES = HOST_MAX_STRING_LENGTH
+
+/**
+ * Caps the byte length of a part's header block `parseMIMEPart` accepts, the bytes before the
+ * part's first empty line (16777216).
+ *
+ * @remarks
+ * A part with no empty line is all header block. The header readers build one entry per field,
+ * parameter, section, line, and encoded-word byte of a block, and a block within the cap keeps
+ * each of them under the host's collection and array limits.
+ */
+export const MIME_MAX_HEADER_BYTES = 16_777_216

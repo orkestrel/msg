@@ -15,6 +15,7 @@ import {
 	EML_EXTENSIONS,
 	EML_MIME_TYPES,
 	FALLBACK_CHARSET,
+	HOST_MAX_STRING_LENGTH,
 	MIME_BASE64_VALUES,
 	MIME_EXTENSIONS,
 	MIME_PARAMETER_HEADERS,
@@ -60,10 +61,17 @@ export function truncateAtNull(text: string): string {
  * @param offset - Byte offset to start reading
  * @param charCount - Number of UTF-16 code units to read
  * @returns Decoded string
- * @throws {@link MSGError} with code `MALFORMED` when `charCount` is not a non-negative safe
- * integer or the requested range exceeds the view's bounds
+ * @throws {@link MSGError} with code `RANGE` when `charCount` exceeds
+ * {@link HOST_MAX_STRING_LENGTH}, before the host decoder runs, and with code `MALFORMED` when
+ * `charCount` is not a non-negative safe integer or the requested range exceeds the view's bounds
  */
 export function readUTF16String(view: DataView, offset: number, charCount: number): string {
+	if (isSafeInteger(charCount) && charCount > HOST_MAX_STRING_LENGTH) {
+		throw new MSGError('RANGE', 'UTF-16 string exceeds the longest string the host builds', {
+			charCount,
+			max: HOST_MAX_STRING_LENGTH,
+		})
+	}
 	const end = offset + charCount * 2
 	if (!isSafeInteger(charCount) || charCount < 0 || offset < 0 || end > view.byteLength) {
 		throw new MSGError('MALFORMED', 'UTF-16 string range is not a whole in-bounds unit count', {
@@ -539,12 +547,16 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 /**
  * Rounds a value up to the nearest multiple of a boundary, which must be a power of 2.
  *
+ * @remarks
+ * Division by a power of 2 is exact, so the result is the exact multiple for every safe integer
+ * value, past 2^31 included.
+ *
  * @param value - Number to round
  * @param boundary - Must be a power of 2
  * @returns Rounded value
  */
 export function roundUpToMultiple(value: number, boundary: number): number {
-	return (value + boundary - 1) & ~(boundary - 1)
+	return Math.ceil(value / boundary) * boundary
 }
 
 /**
@@ -594,6 +606,8 @@ export function compareCFBName(a: string, b: string): number {
  * @param bytes - Bytes to decode
  * @param label - Encoding label, case-insensitive, such as `'utf-8'` or `'koi8-r'`
  * @returns The decoded text, or `undefined` when the host decodes no text under `label`
+ * @throws {@link MSGError} with code `RANGE` when `bytes` holds more than
+ * {@link HOST_MAX_STRING_LENGTH} bytes, before the host decoder runs
  *
  * @example
  * ```ts
@@ -602,6 +616,12 @@ export function compareCFBName(a: string, b: string): number {
  * ```
  */
 export function decodeText(bytes: Uint8Array, label: string): string | undefined {
+	if (bytes.length > HOST_MAX_STRING_LENGTH) {
+		throw new MSGError('RANGE', 'Text bytes exceed the longest string the host builds', {
+			byteLength: bytes.length,
+			max: HOST_MAX_STRING_LENGTH,
+		})
+	}
 	const decoder = attempt(() => new TextDecoder(label))
 	if (!decoder.success) return undefined
 	const view =

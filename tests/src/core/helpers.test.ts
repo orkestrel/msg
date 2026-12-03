@@ -25,6 +25,7 @@ import {
 	truncateAtNull,
 	readUTF16String,
 	decodeText,
+	HOST_MAX_STRING_LENGTH,
 	supportsEncoding,
 	inferCharset,
 	decodeMIMEBase64,
@@ -396,6 +397,16 @@ describe('readUTF16String', () => {
 		const thrown = captureError(() => readUTF16String(new DataView(new ArrayBuffer(8)), -2, 1))
 		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
 	})
+
+	it('throws MSGError RANGE for a count one unit past HOST_MAX_STRING_LENGTH', () => {
+		const view = new DataView(new ArrayBuffer(8))
+		const thrown = captureError(() => readUTF16String(view, 0, HOST_MAX_STRING_LENGTH + 1))
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toEqual({
+			charCount: HOST_MAX_STRING_LENGTH + 1,
+			max: HOST_MAX_STRING_LENGTH,
+		})
+	})
 })
 
 describe('decodeText', () => {
@@ -437,6 +448,19 @@ describe('decodeText', () => {
 
 	it('decodes only the bytes a subarray covers', () => {
 		expect(decodeText(asciiBytes('xHiy').subarray(1, 3), 'windows-1252')).toBe('Hi')
+	})
+
+	it('throws MSGError RANGE one byte past HOST_MAX_STRING_LENGTH and decodes at it', () => {
+		const bytes = new Uint8Array(HOST_MAX_STRING_LENGTH + 1)
+		const thrown = captureError(() => decodeText(bytes, 'utf-8'))
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toEqual({
+			byteLength: HOST_MAX_STRING_LENGTH + 1,
+			max: HOST_MAX_STRING_LENGTH,
+		})
+		expect(decodeText(bytes.subarray(0, HOST_MAX_STRING_LENGTH), 'utf-8')?.length).toBe(
+			HOST_MAX_STRING_LENGTH,
+		)
 	})
 })
 
@@ -613,6 +637,12 @@ describe('roundUpToMultiple', () => {
 	it('rounds a multiple+1 up to the next boundary', () => {
 		expect(roundUpToMultiple(513, 512)).toBe(1024)
 	})
+
+	it('answers the exact multiple for a value past 2^31', () => {
+		expect(roundUpToMultiple(2_147_483_137, 512)).toBe(2_147_483_648)
+		expect(roundUpToMultiple(2 ** 32 + 1, 512)).toBe(2 ** 32 + 512)
+		expect(roundUpToMultiple(2 ** 52 + 1, 512)).toBe(2 ** 52 + 512)
+	})
 })
 
 describe('computeSectors', () => {
@@ -626,6 +656,10 @@ describe('computeSectors', () => {
 
 	it('returns 2 for one sector + 1 byte', () => {
 		expect(computeSectors(513, 512)).toBe(2)
+	})
+
+	it('counts the sectors of a byte count past 2^31', () => {
+		expect(computeSectors(2_147_483_680, 512)).toBe(4_194_305)
 	})
 })
 

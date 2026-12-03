@@ -738,6 +738,115 @@ describe('MSG — named properties', () => {
 	})
 })
 
+describe('MSG — property stream records', () => {
+	const cyrillic = Uint8Array.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2])
+	const messageFlags = 0x0e070003
+
+	it('keys a fixed-size field by the last record that repeats its tag', () => {
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [
+					[messageFlags, encodeFixedValue(1)],
+					[messageFlags, encodeFixedValue(2)],
+				],
+			}),
+		).fields
+
+		expect(fields?.messageFlags).toBe(2)
+	})
+
+	it('keys a field by its value stream over a property record of the same name', () => {
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [[messageFlags, encodeFixedValue(1)]],
+				streams: [[messageFlags, encodeFixedValue(9)]],
+			}),
+		).fields
+
+		expect(fields?.messageFlags).toBe(9)
+	})
+
+	it('decodes PT_STRING8 values in the first messageCodepage record and keys the field by the last', () => {
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [
+					[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)],
+					[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1252)],
+				],
+				streams: [[PROPERTY_TAGS.subjectString8, cyrillic]],
+			}),
+		).fields
+
+		expect(fields?.subject).toBe('Привет')
+		expect(fields?.messageCodepage).toBe(1252)
+	})
+
+	it('marks an attachment embedded for an attachMethod record of 5 that a later record of 6 follows', () => {
+		const attachment = new MSG(
+			buildMessageFile({
+				attachments: [
+					{
+						properties: [
+							[PROPERTY_TAGS.attachMethod, encodeFixedValue(5)],
+							[PROPERTY_TAGS.attachMethod, encodeFixedValue(6)],
+						],
+						object: { nodes: [{ name: 'Contents', bytes: asciiBytes('ole stream') }] },
+					},
+				],
+			}),
+		).fields?.attachments?.[0]
+
+		expect(attachment?.embedded).toBe(true)
+	})
+
+	it('reads no record after the first zero tag', () => {
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [
+					[messageFlags, encodeFixedValue(7)],
+					[0, encodeFixedValue(0)],
+					[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)],
+				],
+				streams: [[PROPERTY_TAGS.subjectString8, cyrillic]],
+			}),
+		).fields
+
+		expect(fields?.messageFlags).toBe(7)
+		expect(fields?.messageCodepage).toBeUndefined()
+		expect(fields?.subject).toBe('Ïðèâåò')
+	})
+
+	it('keys a named property by the last name-id entry that names its property index', () => {
+		const entries = new Uint8Array(16)
+		const view = new DataView(entries.buffer)
+		for (const [index, lid] of [0x820d, 0x820e].entries()) {
+			view.setUint32(index * 8, lid, true)
+			view.setUint16(index * 8 + 4, 3 << 1, true)
+		}
+		const storage = buildNameStorage([{ set: PSETID_APPOINTMENT, lid: 0x820d }])
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [[0x80000040, encodeFileTimeValue(new Date('2026-12-01T10:00:00Z'))]],
+				nodes: [
+					{
+						name: storage.name,
+						children: (storage.children ?? []).map((node) =>
+							node.name === '__substg1.0_00030102' ? { name: node.name, bytes: entries } : node,
+						),
+					},
+				],
+			}),
+		).fields
+
+		expect(fields?.appointmentStart).toBeUndefined()
+		expect(
+			fields?.appointmentEnd === undefined
+				? undefined
+				: new Date(fields.appointmentEnd).toISOString(),
+		).toBe('2026-12-01T10:00:00.000Z')
+	})
+})
+
 describe('MSG — html of a msg input', () => {
 	it.each(['test.msg', 'attachmentFiles.msg', 'msgInMsg.msg', 'unicode1.msg'])(
 		'reads the HTML the RTF body of %s encapsulates',

@@ -3,7 +3,12 @@ import { isUTF8 } from '@orkestrel/codec'
 import { isSafeInteger } from '@orkestrel/contract'
 import { lowercaseASCII, sanitizeURL } from '@orkestrel/html'
 import { MSGError } from './errors.js'
-import { EML_MAX_BYTES, MIME_ENCLOSED_TYPES, MIME_MAX_DEPTH } from './constants.js'
+import {
+	EML_MAX_BYTES,
+	MIME_ENCLOSED_TYPES,
+	MIME_MAX_DEPTH,
+	MIME_MAX_HEADER_BYTES,
+} from './constants.js'
 import {
 	decodeMIMEEncoding,
 	decodePercentEncoding,
@@ -65,8 +70,9 @@ export function parseContentId(value: string): string | undefined {
  * @param depth - Nesting depth of this part. Default: `0`
  * @returns Parsed MIMEPart tree
  * @throws {@link MSGError} with code `RANGE` when `depth` is not a non-negative safe integer or
- * `bytes` holds more than {@link EML_MAX_BYTES} bytes, and with code `CYCLE` when nesting exceeds
- * {@link MIME_MAX_DEPTH}
+ * `bytes` holds more than {@link EML_MAX_BYTES} bytes or a part's header block, this part's or an
+ * enclosed one's, holds more than {@link MIME_MAX_HEADER_BYTES} bytes, before the block decodes, and
+ * with code `CYCLE` when nesting exceeds {@link MIME_MAX_DEPTH}
  *
  * @example
  * ```ts
@@ -100,6 +106,12 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 		}
 	}
 	const header = bytes.subarray(0, blank)
+	if (header.length > MIME_MAX_HEADER_BYTES) {
+		throw new MSGError('RANGE', 'MIME part header block exceeds the maximum byte length', {
+			byteLength: header.length,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	}
 	const body = bytes.subarray(blank + (bytes[blank] === 0x0a ? 1 : 2))
 
 	const headers = extractMIMEHeaders(decodeText(header, inferCharset(header)) ?? '')
