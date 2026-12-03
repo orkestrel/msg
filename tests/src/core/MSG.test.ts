@@ -1,19 +1,25 @@
+import type { MessageFixture } from '../../setupServer.js'
 import { describe, it, expect } from 'vitest'
 import {
 	MSG,
 	burnCFB,
-	createMSG,
 	isMSGError,
 	isMSGFile,
 	MSG_CATEGORY_DOCUMENT,
 	MSG_CATEGORY_ROOT,
+	MSG_END_OF_CHAIN,
 	MSG_HEADER_BAT_COUNT_OFFSET,
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_PROPERTY_START_OFFSET,
+	MSG_HEADER_SBAT_START_OFFSET,
+	MSG_PROP_CATEGORY_OFFSET,
 	MSG_PROP_NAME_SIZE_OFFSET,
+	MSG_PROP_SIZE_OFFSET,
+	MSG_PROP_START_BLOCK_OFFSET,
+	MSG_SECTOR_SIZE,
 	MIME_MAX_DEPTH,
 } from '@src/core'
-import { attempt, isSuccess } from '@orkestrel/contract'
+import { attempt } from '@orkestrel/contract'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	asciiBytes,
@@ -27,6 +33,7 @@ import {
 	EMBEDDED_NAMES,
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
+	buildCompoundFile,
 	buildCompressedRTF,
 	buildHTMLMessage,
 	buildMessageFile,
@@ -42,9 +49,6 @@ import {
 // Mirrors src/core/MSG.ts 1:1, as `.claude/rules/tests.md` § Test contract requires:
 // the single MSG class parses both .eml (RFC 2822 / MIME) and .msg (CFB/OLE2) input
 // eagerly in its constructor, throwing a typed MSGError on malformed/unsupported input.
-// createMSG wraps the same construction, surfacing every parse failure as a
-// Failure<MSGError> in the returned Result<MSGInterface, MSGError> rather
-// than throwing it; an unexpected non-MSGError error still propagates.
 
 // === eml parsing
 
@@ -190,9 +194,11 @@ describe('MSG — embedded messages', () => {
 		const index = (msg.fields?.attachments ?? []).findIndex((field) => field.embedded === true)
 		const burned = msg.attachment(index)
 		const kept = requireValue(msg.chain.messages[0]?.attachments[index])
+		const view = new DataView(kept.bytes.buffer, kept.bytes.byteOffset, kept.bytes.byteLength)
 
 		expect(kept.name).toBe(burned.name)
 		expect(kept.bytes).toStrictEqual(burned.bytes)
+		expect(isMSGFile(view)).toBe(true)
 		expect(new MSG(kept.bytes).chain.messages[0]?.subject).toBe(msg.chain.messages[1]?.subject)
 	})
 
@@ -374,6 +380,112 @@ describe('MSG — codepage of PT_STRING8 values', () => {
 		const subjects = new MSG(codepage1251).chain.messages.map((message) => message.subject)
 
 		expect(subjects).toEqual(['Привет', 'Привет', 'оПХБЕР'])
+	})
+
+	it('burns an embedded message that carries no codepage as a file that names the codepage it inherits', () => {
+		const bytes = new MSG(codepage1251).attachment(1).bytes
+		const standalone = new MSG(bytes).fields
+		// PidTagMessageCodepage (0x3FFD0003), flags readable and writable (0x06), value 1251 (0x04E3)
+		const entry = [0x03, 0x00, 0xfd, 0x3f, 0x06, 0, 0, 0, 0xe3, 0x04, 0, 0, 0, 0, 0, 0]
+
+		expect(standalone?.subject).toBe('Привет')
+		expect(standalone?.messageCodepage).toBe(1251)
+		expect(Buffer.from(bytes).indexOf(Buffer.from(entry))).toBeGreaterThan(0)
+	})
+
+	it('burns an embedded message that carries its own codepage with that codepage alone', () => {
+		const standalone = new MSG(new MSG(codepage1251).attachment(2).bytes).fields
+
+		expect(standalone?.subject).toBe('оПХБЕР')
+		expect(standalone?.messageCodepage).toBe(20866)
+	})
+
+	it('burns an embedded message with the codepage of the attachment storage that holds it', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				{
+					properties: [
+						[PROPERTY_TAGS.attachMethod, encodeFixedValue(5)],
+						[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)],
+					],
+					object: { streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] },
+				},
+			],
+		})
+
+		expect(new MSG(new MSG(bytes).attachment(0).bytes).fields?.subject).toBe('Привет')
+	})
+
+	it.each([
+		[
+			'the root',
+			{
+				properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+				attachments: [
+					embedMessage({
+						attachments: [embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] })],
+					}),
+				],
+			},
+		],
+		[
+			'the embedded message that holds it',
+			{
+				attachments: [
+					embedMessage({
+						properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+						attachments: [embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] })],
+					}),
+				],
+			},
+		],
+		[
+			'the attachment storage that holds the embedded message above it',
+			{
+				attachments: [
+					{
+						properties: [
+							[PROPERTY_TAGS.attachMethod, encodeFixedValue(5)],
+							[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)],
+						],
+						object: {
+							attachments: [embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] })],
+						},
+					},
+				],
+			},
+		],
+	] as const)(
+		'burns a message embedded two levels down with the codepage of %s',
+		(_, fixture: MessageFixture) => {
+			const kept = requireValue(
+				new MSG(buildMessageFile(fixture)).chain.messages[1]?.attachments[0],
+			)
+
+			expect(new MSG(kept.bytes).fields?.subject).toBe('Привет')
+		},
+	)
+
+	it('writes no codepage that only the encoding option supplies', () => {
+		const bytes = buildMessageFile({
+			attachments: [embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] })],
+		})
+		const standalone = new MSG(new MSG(bytes, { encoding: 'windows-1251' }).attachment(0).bytes)
+			.fields
+
+		expect(standalone?.messageCodepage).toBeUndefined()
+		expect(standalone?.subject).toBe('Ïðèâåò')
+	})
+
+	it('burns the whole file with no codepage added to an embedded message', () => {
+		const reparsed = new MSG(new MSG(codepage1251).burn())
+
+		expect(reparsed.fields?.attachments?.[1]?.nested?.messageCodepage).toBeUndefined()
+		expect(reparsed.chain.messages.map((message) => message.subject)).toEqual([
+			'Привет',
+			'Привет',
+			'оПХБЕР',
+		])
 	})
 
 	it('decodes in the encoding option ahead of messageCodepage', () => {
@@ -600,24 +712,285 @@ describe('MSG — a directory entry name-size field set to an odd byte count', (
 	})
 })
 
-// === createMSG — total Result boundary
+// === Sector ownership: each sector and mini sector belongs to one chain of exactly the length its size needs
 
-describe('MSG — createMSG never throws', () => {
-	it('returns a Success for valid msg bytes', () => {
-		const result = createMSG(toArrayBuffer(readFixture('test.msg')))
-		expect(isSuccess(result)).toBe(true)
-		if (!isSuccess(result)) throw new Error('unreachable')
-		expect(result.value.chain.format).toBe('msg')
+describe('MSG — sector ownership', () => {
+	it('throws MSGError MALFORMED at construction for Contents streams that declare more bytes than the file holds', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				{
+					properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(6)]],
+					object: {
+						nodes: [
+							{ name: 'Contents', bytes: asciiBytes('ole') },
+							{ name: 'CompObj', bytes: asciiBytes('obj') },
+						],
+					},
+				},
+			],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		for (const name of ['Contents', 'CompObj']) {
+			const entry = Buffer.from(copy).indexOf(Buffer.from(name, 'utf16le'))
+			view.setInt32(entry + MSG_PROP_SIZE_OFFSET, 0x7ffffe00, true)
+		}
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		expect(isMSGError(thrown) && thrown.context?.size).toBe(0x7ffffe00)
 	})
 
-	it('returns a Failure with an MSGError for unsupported bytes', () => {
-		const bytes = new TextEncoder().encode('hello world')
-		const result = createMSG(toArrayBuffer(bytes))
-		expect(isSuccess(result)).toBe(false)
-		if (isSuccess(result)) throw new Error('unreachable')
-		expect(isMSGError(result.error)).toBe(true)
-		if (!isMSGError(result.error)) throw new Error('unreachable')
-		expect(result.error.code).toBe('UNSUPPORTED')
+	it('throws MSGError MALFORMED for attachment streams that name one shared sector chain', () => {
+		const html = Uint8Array.from({ length: 5000 }, (_, index) => index % 251)
+		const bytes = buildMessageFile({
+			attachments: [
+				{ streams: [[0x10130102, html]] },
+				{ streams: [[0x10130102, html]] },
+				{ streams: [[0x10130102, html]] },
+			],
+		})
+		const name = Buffer.from('__substg1.0_10130102', 'utf16le')
+		const entries = Array.from({ length: bytes.length / 128 }, (_, index) => index * 128).filter(
+			(offset) => name.equals(bytes.subarray(offset, offset + name.length)),
+		)
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const start = view.getInt32((entries[0] ?? 0) + MSG_PROP_START_BLOCK_OFFSET, true)
+		for (const entry of entries.slice(1)) {
+			view.setInt32(entry + MSG_PROP_START_BLOCK_OFFSET, start, true)
+		}
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(entries).toHaveLength(3)
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		expect(isMSGError(thrown) && thrown.context?.sector).toBe(start)
+	})
+
+	it('throws MSGError MALFORMED for one-byte streams that start at the first mini sector of another stream chain', () => {
+		const bytes = buildMessageFile({
+			streams: [[PROPERTY_TAGS.body, encodeUnicodeValue('x'.repeat(1500))]],
+			attachments: [
+				{ streams: [[PROPERTY_TAGS.fileName, Uint8Array.of(0x41)]] },
+				{ streams: [[PROPERTY_TAGS.fileName, Uint8Array.of(0x42)]] },
+			],
+		})
+		const name = Buffer.from('__substg1.0_3707001F', 'utf16le')
+		const entries = Array.from({ length: bytes.length / 128 }, (_, index) => index * 128).filter(
+			(offset) => name.equals(bytes.subarray(offset, offset + name.length)),
+		)
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const body = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_1000001F', 'utf16le'))
+		const start = view.getInt32(body + MSG_PROP_START_BLOCK_OFFSET, true)
+		for (const entry of entries) view.setInt32(entry + MSG_PROP_START_BLOCK_OFFSET, start, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(entries).toHaveLength(2)
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		expect(isMSGError(thrown) && thrown.context?.mini).toBe(true)
+	})
+
+	it('reads a one-byte stream whose mini-FAT link past the one sector its size needs points back at itself', () => {
+		const bytes = buildMessageFile({ streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('A')]] })
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_0037001E', 'utf16le'))
+		const mini = view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true)
+		const table = (view.getInt32(MSG_HEADER_SBAT_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		view.setInt32(table + mini * 4, mini, true)
+
+		expect(new MSG(copy).fields?.subject).toBe('A')
+	})
+
+	it('reads one-sector small streams without the mini-FAT, so a mini-FAT sector outside the file goes unread', () => {
+		const bytes = buildMessageFile({ streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('A')]] })
+		const copy = new Uint8Array(bytes)
+		new DataView(copy.buffer).setInt32(MSG_HEADER_SBAT_START_OFFSET, 0x7fff0, true)
+
+		expect(new MSG(copy).fields?.subject).toBe('A')
+	})
+
+	it('throws MSGError CYCLE for a data stream whose big-block chain revisits its own sector', () => {
+		const bytes = buildMessageFile({
+			streams: [[PROPERTY_TAGS.body, encodeUnicodeValue('x'.repeat(3000))]],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_1000001F', 'utf16le'))
+		const sector = view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true)
+		const fat = (view.getInt32(MSG_HEADER_BAT_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		view.setInt32(fat + sector * 4, sector, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(sector).toBeLessThan(MSG_SECTOR_SIZE / 4)
+		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
+	})
+
+	it.each([
+		['ends', MSG_END_OF_CHAIN],
+		['falls outside the FAT', 0x7fff],
+	])(
+		'throws MSGError MALFORMED for a big-block chain that %s before the sectors its size needs',
+		(_, link) => {
+			const bytes = buildMessageFile({
+				streams: [[PROPERTY_TAGS.body, encodeUnicodeValue('x'.repeat(3000))]],
+			})
+			const copy = new Uint8Array(bytes)
+			const view = new DataView(copy.buffer)
+			const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_1000001F', 'utf16le'))
+			const sector = view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true)
+			const fat = (view.getInt32(MSG_HEADER_BAT_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+			view.setInt32(fat + sector * 4, link, true)
+
+			const thrown = captureError(() => new MSG(copy))
+			expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		},
+	)
+
+	it.each([
+		['ends', MSG_END_OF_CHAIN],
+		['falls outside the mini-FAT', 0x7fff],
+	])(
+		'throws MSGError MALFORMED for a mini-FAT chain that %s before the mini sectors its size needs',
+		(_, link) => {
+			const bytes = buildMessageFile({
+				streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('y'.repeat(100))]],
+			})
+			const copy = new Uint8Array(bytes)
+			const view = new DataView(copy.buffer)
+			const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_0037001E', 'utf16le'))
+			const mini = view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true)
+			const table = (view.getInt32(MSG_HEADER_SBAT_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+			view.setInt32(table + mini * 4, link, true)
+
+			const thrown = captureError(() => new MSG(copy))
+			expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		},
+	)
+
+	it('throws MSGError MALFORMED for a root entry whose mini-stream container chain is shorter than its size', () => {
+		const bytes = buildCompoundFile([
+			{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') },
+		])
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		view.setInt32(root + MSG_PROP_SIZE_OFFSET, 3 * MSG_SECTOR_SIZE, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+	})
+
+	it('throws MSGError MALFORMED naming the root for a stream that starts in the mini-stream container', () => {
+		const bytes = buildMessageFile({
+			streams: [
+				[PROPERTY_TAGS.subject, encodeUnicodeValue('Small')],
+				[PROPERTY_TAGS.body, encodeUnicodeValue('x'.repeat(3000))],
+			],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const body = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_1000001F', 'utf16le'))
+		const container = view.getInt32(root + MSG_PROP_START_BLOCK_OFFSET, true)
+		view.setInt32(body + MSG_PROP_START_BLOCK_OFFSET, container, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+		expect(isMSGError(thrown) && thrown.context?.owner).toBe(0)
+	})
+
+	it('claims no sector for a stream entry the directory tree does not reach', () => {
+		const bytes = buildMessageFile({
+			streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('Reached')]],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const directory = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const slot =
+			Array.from({ length: MSG_SECTOR_SIZE / 128 }, (_, index) => directory + index * 128).find(
+				(offset) => copy[offset + MSG_PROP_CATEGORY_OFFSET] === 0,
+			) ?? -1
+		copy[slot + MSG_PROP_CATEGORY_OFFSET] = MSG_CATEGORY_DOCUMENT
+		view.setInt32(slot + MSG_PROP_START_BLOCK_OFFSET, 0, true)
+		view.setInt32(slot + MSG_PROP_SIZE_OFFSET, copy.length + 1, true)
+
+		expect(slot).toBeGreaterThan(directory)
+		expect(new MSG(copy).fields?.subject).toBe('Reached')
+	})
+
+	it('claims no sector for the start and size a storage entry carries', () => {
+		const bytes = buildMessageFile({
+			attachments: [{ streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('a.txt')]] }],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const storage = Buffer.from(copy).indexOf(
+			Buffer.from('__attach_version1.0_#00000000', 'utf16le'),
+		)
+		const stream = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_3707001F', 'utf16le'))
+		view.setInt32(
+			storage + MSG_PROP_START_BLOCK_OFFSET,
+			view.getInt32(stream + MSG_PROP_START_BLOCK_OFFSET, true),
+			true,
+		)
+		view.setInt32(storage + MSG_PROP_SIZE_OFFSET, 64, true)
+
+		expect(new MSG(copy).fields?.attachments?.map((attachment) => attachment.fileName)).toEqual([
+			'a.txt',
+		])
+	})
+
+	it('reads the small streams of a file whose header names sector 0 as the mini-FAT start', () => {
+		const bytes = buildCompoundFile([
+			{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') },
+		])
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		// the directory and the mini-FAT each hold one sector, so trading their places leaves the FAT as it is
+		const swapped = Uint8Array.from(bytes, (byte, offset) =>
+			offset >= MSG_SECTOR_SIZE && offset < 2 * MSG_SECTOR_SIZE
+				? (bytes[offset + MSG_SECTOR_SIZE] ?? 0)
+				: offset >= 2 * MSG_SECTOR_SIZE && offset < 3 * MSG_SECTOR_SIZE
+					? (bytes[offset - MSG_SECTOR_SIZE] ?? 0)
+					: byte,
+		)
+		const moved = patchBytes(swapped, [
+			[MSG_HEADER_PROPERTY_START_OFFSET, 1],
+			[MSG_HEADER_SBAT_START_OFFSET, 0],
+		])
+
+		expect([
+			view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true),
+			view.getInt32(MSG_HEADER_SBAT_START_OFFSET, true),
+		]).toEqual([0, 1])
+		expect(new MSG(moved).fields?.subject).toBe('Built')
+	})
+})
+
+describe('MSG — child order', () => {
+	it('lists attachments in name order for a directory tree that walks #00000001 first, as burn() writes them', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				{ streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('first.txt')]] },
+				{ streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('second.txt')]] },
+			],
+		})
+		const [zero, one] = ['__attach_version1.0_#00000000', '__attach_version1.0_#00000001'].map(
+			(name) => Buffer.from(bytes).indexOf(Buffer.from(name, 'utf16le')),
+		)
+		// trading the last digit of the two names leaves the tree's in-order walk meeting #00000001 first
+		const swapped = patchBytes(bytes, [
+			[(zero ?? 0) + 56, 0x31],
+			[(one ?? 0) + 56, 0x30],
+		])
+		const msg = new MSG(swapped)
+		const order = msg.fields?.attachments?.map((attachment) => attachment.fileName)
+
+		expect(order).toEqual(['second.txt', 'first.txt'])
+		expect(
+			new MSG(msg.burn()).fields?.attachments?.map((attachment) => attachment.fileName),
+		).toEqual(order)
 	})
 })
 
@@ -649,22 +1022,6 @@ describe('MSG — msgInMsg.msg exercises an embedded .msg attachment', () => {
 
 		expect(inner.nested).toBeDefined()
 		expect(inner.nested?.category).toBe('msg')
-	})
-
-	it('reads the embedded .msg binary content as a valid CFB file via attachment()', () => {
-		const msg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
-		const attachments = msg.fields?.attachments ?? []
-		const innerIndex = attachments.findIndex((attachment) => attachment.embedded === true)
-		expect(innerIndex).toBeGreaterThanOrEqual(0)
-
-		const result = msg.attachment(innerIndex)
-		const view = new DataView(result.bytes.buffer, result.bytes.byteOffset, result.bytes.byteLength)
-		expect(isMSGFile(view)).toBe(true)
-
-		const innerMsg = new MSG(toArrayBuffer(result.bytes))
-		expect(innerMsg.fields?.category).toBe('msg')
-		const innerAttachment = requireValue(attachments[innerIndex])
-		expect(innerMsg.fields?.subject).toBe(innerAttachment.nested?.subject)
 	})
 })
 

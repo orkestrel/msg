@@ -3,7 +3,7 @@ import { isUTF8 } from '@orkestrel/codec'
 import { isSafeInteger } from '@orkestrel/contract'
 import { lowercaseASCII, sanitizeURL } from '@orkestrel/html'
 import { MSGError } from './errors.js'
-import { MIME_ENCLOSED_TYPES, MIME_MAX_DEPTH } from './constants.js'
+import { EML_MAX_BYTES, MIME_ENCLOSED_TYPES, MIME_MAX_DEPTH } from './constants.js'
 import {
 	decodeMIMEEncoding,
 	decodePercentEncoding,
@@ -63,8 +63,9 @@ export function parseContentId(value: string): string | undefined {
  * @param bytes - The part's bytes, header block first
  * @param depth - Nesting depth of this part. Default: `0`
  * @returns Parsed MIMEPart tree
- * @throws {@link MSGError} with code `RANGE` when `depth` is not a non-negative safe integer, and
- * with code `CYCLE` when nesting exceeds {@link MIME_MAX_DEPTH}
+ * @throws {@link MSGError} with code `RANGE` when `depth` is not a non-negative safe integer or
+ * `bytes` holds more than {@link EML_MAX_BYTES} bytes, and with code `CYCLE` when nesting exceeds
+ * {@link MIME_MAX_DEPTH}
  *
  * @example
  * ```ts
@@ -80,6 +81,12 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 		throw new MSGError('CYCLE', 'MIME part nesting exceeds maximum depth', {
 			depth,
 			max: MIME_MAX_DEPTH,
+		})
+	}
+	if (bytes.length > EML_MAX_BYTES) {
+		throw new MSGError('RANGE', 'MIME part exceeds the maximum byte length', {
+			byteLength: bytes.length,
+			max: EML_MAX_BYTES,
 		})
 	}
 

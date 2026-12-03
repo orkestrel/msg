@@ -10,6 +10,7 @@ import {
 	isMSGFile,
 	MSG,
 	MSG_CODEPAGES,
+	MIME_BASE64_VALUES,
 	RTF_COMPRESSED_MAGIC,
 	RTF_CRC_TABLE,
 	RTF_DICTIONARY,
@@ -511,6 +512,16 @@ describe('decodeMIMEBase64', () => {
 			.match(/.{1,76}/g)
 			?.join('\r\n')
 		expect(decodeMIMEBase64(asciiBytes(requireValue(encoded)))).toEqual(every)
+	})
+
+	it('reads each alphabet character btoa writes as its value and every other byte as 64', () => {
+		const values = Array.from({ length: 64 }, (_, value) => value)
+		const codes = values.map((value) => btoa(String.fromCharCode(value << 2)).charCodeAt(0))
+		expect(codes.map((code) => MIME_BASE64_VALUES.charCodeAt(code))).toEqual(values)
+		expect(MIME_BASE64_VALUES.length).toBe(256)
+		expect(
+			Array.from(MIME_BASE64_VALUES).filter((value) => value.charCodeAt(0) !== 64).length,
+		).toBe(64)
 	})
 })
 
@@ -1160,6 +1171,23 @@ describe('extractMIMEHeader', () => {
 		expect(extractMIMEHeader('text/plain (body text); charset=utf-8').value).toBe('text/plain')
 	})
 
+	it('keeps encoded-word-shaped boundary and charset values literal (RFC 2047 § 5)', () => {
+		const header = extractMIMEHeader(
+			'multipart/mixed; boundary="=?utf-8?q?mix?="; charset==?utf-8?q?x?=; ' +
+				'start*0="=?utf-8?q?"; start*1="a?="',
+		)
+		expect(header.params.get('boundary')).toBe('=?utf-8?q?mix?=')
+		expect(header.params.get('charset')).toBe('=?utf-8?q?x?=')
+		expect(header.params.get('start')).toBe('=?utf-8?q?a?=')
+	})
+
+	it.each([
+		['name', 'image/png; name="=?UTF-8?Q?caf=C3=A9.png?="'],
+		['filename', 'attachment; filename*0="=?UTF-8?Q?caf"; filename*1="=C3=A9.png?="'],
+	])('decodes the encoded words of a plain %s parameter', (name, text) => {
+		expect(extractMIMEHeader(text).params.get(name)).toBe('café.png')
+	})
+
 	it('removes a comment from a parameter value, as RFC 2045 § 5.1 reads it', () => {
 		const header = extractMIMEHeader('text/plain; charset=us-ascii (Plain text)')
 		expect(header.params.get('charset')).toBe('us-ascii')
@@ -1313,6 +1341,14 @@ describe('decodeMIMEText', () => {
 	it('returns an empty string for an empty body', () => {
 		expect(decodeMIMEText(new Uint8Array(0), 'base64', 'utf-8')).toBe('')
 	})
+
+	it.each([
+		['a big-endian byte order mark', 'UTF-16', [0xfe, 0xff, 0x00, 0x48, 0x00, 0x69]],
+		['a little-endian byte order mark', 'utf-16', [0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]],
+		['no byte order mark as big-endian', ' utf-16 ', [0x00, 0x48, 0x00, 0x69]],
+	])('decodes a utf-16 body with %s (RFC 2781 § 4.3)', (_title, charset, body) => {
+		expect(decodeMIMEText(new Uint8Array(body), 'binary', charset)).toBe('Hi')
+	})
 })
 
 describe('decodeMIMEWords', () => {
@@ -1375,6 +1411,19 @@ describe('decodeMIMEWords', () => {
 
 	it('drops an RFC 2231 language suffix from a word charset', () => {
 		expect(decodeMIMEWords('=?UTF-8*en?Q?Caf=C3=A9?=')).toBe('Café')
+	})
+
+	it('decodes a utf-16 word by its byte order mark (RFC 2781 § 4.3)', () => {
+		expect(decodeMIMEWords('=?utf-16?B?/v8ASABp?=')).toBe('Hi')
+	})
+
+	it('keeps the text between two words that are not adjacent', () => {
+		expect(decodeMIMEWords('=?UTF-8?Q?a?= and =?UTF-8?Q?b?=')).toBe('a and b')
+		expect(decodeMIMEWords('=?UTF-8?Q?a?==?UTF-8?Q?b?=')).toBe('ab')
+	})
+
+	it('decodes a long run of adjacent words as one run', () => {
+		expect(decodeMIMEWords('=?a?Q?b?= '.repeat(10_000))).toBe(`${'b'.repeat(10_000)} `)
 	})
 })
 

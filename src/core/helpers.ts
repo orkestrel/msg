@@ -15,8 +15,10 @@ import {
 	EML_EXTENSIONS,
 	EML_MIME_TYPES,
 	FALLBACK_CHARSET,
+	MIME_BASE64_VALUES,
 	MIME_EXTENSIONS,
 	MIME_PARAMETER_HEADERS,
+	MIME_WORD_PARAMETERS,
 	MSG_EXTENSIONS,
 	MSG_CODEPAGES,
 	MSG_FILE_HEADER,
@@ -647,10 +649,11 @@ export function inferCharset(bytes: Uint8Array): string {
  * outside the Base64 alphabet, and never throws.
  *
  * @remarks
- * The bytes read as `windows-1252` text, one character per byte. Decoding stops at the first `=`,
- * a lone trailing character carries less than one byte and is dropped, and unused trailing bits
- * are discarded, so line-wrapped text, missing padding, and a non-zero trailing bit all decode.
- * `decodeBase64` from `@orkestrel/codec` refuses each of those inputs.
+ * One pass reads each byte's value from {@link MIME_BASE64_VALUES} and skips a byte outside the
+ * alphabet. Decoding stops at the first `=`, a lone trailing character carries less than one byte
+ * and is dropped, and unused trailing bits are discarded, so line-wrapped text, missing padding,
+ * and a non-zero trailing bit all decode. `decodeBase64` from `@orkestrel/codec` refuses each of
+ * those inputs.
  *
  * @param bytes - The encoded body
  * @returns The decoded bytes
@@ -661,13 +664,29 @@ export function inferCharset(bytes: Uint8Array): string {
  * ```
  */
 export function decodeMIMEBase64(bytes: Uint8Array): Uint8Array {
-	const text = (decodeText(bytes, 'windows-1252') ?? '').replace(/[^A-Za-z0-9+/=]/g, '')
-	const padding = text.indexOf('=')
-	const data = padding === -1 ? text : text.slice(0, padding)
-	const binary = atob(data.length % 4 === 1 ? data.slice(0, -1) : data)
-	const decoded = new Uint8Array(binary.length)
-	for (let index = 0; index < binary.length; index++) decoded[index] = binary.charCodeAt(index)
-	return decoded
+	const decoded = new Uint8Array(Math.floor((bytes.length * 3) / 4))
+	let written = 0
+	let group = 0
+	let count = 0
+	for (let index = 0; index < bytes.length; index++) {
+		const byte = bytes[index] ?? 0
+		if (byte === 0x3d) break
+		const value = MIME_BASE64_VALUES.charCodeAt(byte)
+		if (value === 64) continue
+		group = (group << 6) | value
+		count++
+		if (count === 4) {
+			decoded[written] = group >> 16
+			decoded[written + 1] = group >> 8
+			decoded[written + 2] = group
+			written += 3
+			group = 0
+			count = 0
+		}
+	}
+	if (count >= 2) decoded[written] = count === 2 ? group >> 4 : group >> 10
+	if (count === 3) decoded[written + 1] = group >> 2
+	return decoded.slice(0, written + (count === 3 ? 2 : count === 2 ? 1 : 0))
 }
 
 /**
@@ -934,8 +953,9 @@ export function decodePercentEncoding(text: string): Uint8Array {
  * decode once in that charset, falling back to {@link inferCharset}, so a character split across
  * sections survives. An RFC 2231 value wins over a plain one of the same name, `name*` wins over
  * sections, the first of two
- * duplicates wins, and a plain value decodes its RFC 2047 encoded words through
- * {@link decodeMIMEWords}. A malformed parameter never throws.
+ * duplicates wins, and a plain value of a parameter {@link MIME_WORD_PARAMETERS} lists decodes its
+ * RFC 2047 encoded words through {@link decodeMIMEWords}; every other plain value, `boundary` and
+ * `charset` included, stays literal (RFC 2047 § 5). A malformed parameter never throws.
  *
  * @param text - The header value, without its name
  * @returns The value and its parameter map, keyed by lowercase name
@@ -984,11 +1004,14 @@ export function extractMIMEHeader(text: string): MIMEHeader {
 		const gap = indexed.findIndex(([index], position) => index !== position)
 		const sections = indexed.slice(0, gap === -1 ? indexed.length : gap).map(([, field]) => field)
 		const encoded = whole === undefined ? sections : [whole]
+		const worded = MIME_WORD_PARAMETERS.includes(base)
 		if (encoded.length === 0) {
-			return plain === undefined ? [] : [[base, decodeMIMEWords(plain.text)] as const]
+			if (plain === undefined) return []
+			return [[base, worded ? decodeMIMEWords(plain.text) : plain.text] as const]
 		}
 		if (!encoded.some((field) => field.extended)) {
-			return [[base, decodeMIMEWords(encoded.map((field) => field.text).join(''))] as const]
+			const joined = encoded.map((field) => field.text).join('')
+			return [[base, worded ? decodeMIMEWords(joined) : joined] as const]
 		}
 		const [lead] = encoded
 		const head = lead?.extended === true ? lead.text : ''
@@ -1077,6 +1100,10 @@ export function decodeMIMEEncoding(body: Uint8Array, encoding: string): Uint8Arr
  * `charset` when the host supports it, and in the charset {@link inferCharset} answers when
  * `charset` is absent or refused.
  *
+ * @remarks
+ * A `utf-16` charset reads as RFC 2781 § 4.3 defines it: little-endian after an `FF FE` byte order
+ * mark, and big-endian otherwise, where the WHATWG label alone reads little-endian.
+ *
  * @param body - The body bytes as the part carries them
  * @param encoding - The `Content-Transfer-Encoding` value, case-insensitive
  * @param charset - The part's `charset` parameter, or `undefined` when it carries none
@@ -1097,7 +1124,11 @@ export function decodeMIMEText(
 		transfer === 'base64' || transfer === 'quoted-printable'
 			? decodeMIMEEncoding(body, encoding)
 			: body
-	const declared = charset === undefined ? undefined : decodeText(bytes, charset)
+	const label =
+		charset?.trim().toLowerCase() === 'utf-16' && !(bytes[0] === 0xff && bytes[1] === 0xfe)
+			? 'utf-16be'
+			: charset
+	const declared = label === undefined ? undefined : decodeText(bytes, label)
 	return declared ?? decodeText(bytes, inferCharset(bytes)) ?? ''
 }
 
@@ -1121,32 +1152,32 @@ export function decodeMIMEText(
  * ```
  */
 export function decodeMIMEWords(text: string): string {
-	return text.replace(
-		/=\?[^?]+\?[BbQq]\?[^?]*\?=(?:[ \t\r\n]+=\?[^?]+\?[BbQq]\?[^?]*\?=)*/g,
-		(run: string) => {
-			const words = Array.from(
-				run.matchAll(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g),
-				([, label = '', form = '', encoded = '']) => {
-					const base64 = form.toUpperCase() === 'B'
-					const bytes = new TextEncoder().encode(base64 ? encoded : encoded.replaceAll('_', ' '))
-					return {
-						charset: (label.split('*')[0] ?? '').toLowerCase(),
-						bytes: decodeMIMEEncoding(bytes, base64 ? 'base64' : 'quoted-printable'),
-					}
-				},
-			)
-			const starts = words.flatMap((word, index) =>
-				index === 0 || words[index - 1]?.charset !== word.charset ? [index] : [],
-			)
-			return starts
-				.map((start, position) => {
-					const group = words.slice(start, starts[position + 1] ?? words.length)
-					const bytes = Uint8Array.from(group.flatMap((word) => Array.from(word.bytes)))
-					return decodeMIMEText(bytes, '8bit', group[0]?.charset)
-				})
-				.join('')
-		},
+	const words = Array.from(text.matchAll(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g), (match) => {
+		const [whole, label = '', form = '', encoded = ''] = match
+		const base64 = form.toUpperCase() === 'B'
+		const bytes = new TextEncoder().encode(base64 ? encoded : encoded.replaceAll('_', ' '))
+		return {
+			start: match.index,
+			end: match.index + whole.length,
+			charset: (label.split('*')[0] ?? '').toLowerCase(),
+			bytes: decodeMIMEEncoding(bytes, base64 ? 'base64' : 'quoted-printable'),
+		}
+	})
+	// Only linear whitespace between two words makes them adjacent; one pattern per word keeps the match linear.
+	const adjacent = words.map(
+		(word, index) =>
+			index > 0 && /^[ \t\r\n]+$/.test(text.slice(words[index - 1]?.end, word.start)),
 	)
+	const starts = words.flatMap((word, index) =>
+		adjacent[index] === true && words[index - 1]?.charset === word.charset ? [] : [index],
+	)
+	const pieces = starts.map((start, position) => {
+		const group = words.slice(start, starts[position + 1] ?? words.length)
+		const bytes = Uint8Array.from(group.flatMap((word) => Array.from(word.bytes)))
+		const gap = adjacent[start] === true ? '' : text.slice(words[start - 1]?.end, group[0]?.start)
+		return gap + decodeMIMEText(bytes, '8bit', group[0]?.charset)
+	})
+	return pieces.join('') + text.slice(words.at(-1)?.end ?? 0)
 }
 
 /**

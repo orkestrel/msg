@@ -40,6 +40,8 @@ import {
 	MSG_L_BIG_BLOCK_MARK,
 	MSG_MINI_SECTOR_SIZE,
 	MSG_MINI_STREAM_CUTOFF,
+	MSG_PROPERTY_FLAGS,
+	MSG_TAG_MESSAGE_CODEPAGE,
 	MSG_HEADER_PROPERTY_START_OFFSET,
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_BAT_COUNT_OFFSET,
@@ -88,6 +90,7 @@ import {
 	toHexLower,
 	readMicrosoftUUID,
 	resolveCodepage,
+	compareCFBName,
 } from './helpers.js'
 import { parseMIMEPart } from './parsers.js'
 import { burnCFB, collectMessages, extractMessageFromMSG } from './shapers.js'
@@ -131,6 +134,8 @@ export class MSG implements MSGInterface {
 	#bat: number[] = []
 	#sbat: number[] = []
 	#properties: MSGDirectoryEntry[] = []
+	#claims = new Int32Array(0)
+	#miniClaims = new Int32Array(0)
 	#bigBlockTable: number[] = []
 	#fields: MSGFieldData | undefined
 	#named: ReadonlyMap<number, MSGNameIdEntry> = new Map()
@@ -193,12 +198,16 @@ export class MSG implements MSGInterface {
 			}
 			this.#sbat = this.#readSbat()
 			this.#properties = this.#readProperties(this.#propertyStart)
+			this.#claimSectors()
 			this.#bigBlockTable = this.#buildBigBlockTable()
 			this.#named = this.#readNamedProperties()
 
 			const fields = this.#extractFields()
 			this.#fields = fields
-			this.#chain = { format: 'msg', messages: this.#collectMessages(fields) }
+			this.#chain = {
+				format: 'msg',
+				messages: this.#collectMessages(fields, fields.messageCodepage),
+			}
 		} else {
 			this.#chain = { format: 'eml', messages: collectMessages(parseMIMEPart(bytes)) }
 		}
@@ -243,7 +252,11 @@ export class MSG implements MSGInterface {
 	 * and for every index when the parsed format is `'eml'`
 	 */
 	attachment(index: number): MSGAttachment {
-		return this.#readAttachment(this.#fields?.attachments ?? [], index)
+		return this.#readAttachment(
+			this.#fields?.attachments ?? [],
+			index,
+			this.#fields?.messageCodepage,
+		)
 	}
 
 	/**
@@ -265,26 +278,37 @@ export class MSG implements MSGInterface {
 			throw new MSGError('BURN', 'Unable to burn MSG file without a root entry')
 		}
 
-		return this.#burnFolder(root, false, false)
+		return this.#burnFolder(root, false, undefined)
 	}
 
 	// === Messages
 
-	// nesting stops where the directory walk's depth bound stopped the field tree
-	#collectMessages(fields: MSGFieldData): readonly EmailMessage[] {
+	// nesting stops where the directory walk's depth bound stopped the field tree; `codepage` is
+	// the PidTagMessageCodepage `fields` carries or inherits, as #readStorage resolves its label
+	#collectMessages(fields: MSGFieldData, codepage: number | undefined): readonly EmailMessage[] {
 		const message = extractMessageFromMSG({
 			parse: () => fields,
-			attachment: (index: number) => this.#readAttachment(fields.attachments ?? [], index),
+			attachment: (index: number) =>
+				this.#readAttachment(fields.attachments ?? [], index, codepage),
 		})
 		return [
 			message,
 			...(fields.attachments ?? []).flatMap((attachment) =>
-				attachment.nested === undefined ? [] : this.#collectMessages(attachment.nested),
+				attachment.nested === undefined
+					? []
+					: this.#collectMessages(
+							attachment.nested,
+							attachment.nested.messageCodepage ?? attachment.messageCodepage ?? codepage,
+						),
 			),
 		]
 	}
 
-	#readAttachment(attachments: readonly MSGFieldData[], index: number): MSGAttachment {
+	#readAttachment(
+		attachments: readonly MSGFieldData[],
+		index: number,
+		codepage: number | undefined,
+	): MSGAttachment {
 		const attachment = attachments[index]
 		if (attachment === undefined) {
 			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
@@ -300,15 +324,20 @@ export class MSG implements MSGInterface {
 				subject === '' ? '' : `${subject}.msg`,
 				display === '' ? '' : `${display}.msg`,
 			].find((candidate) => candidate !== '')
+			// a standalone file has no ancestor to inherit from, so it carries the inherited codepage itself
+			const inherited =
+				attachment.nested?.messageCodepage === undefined
+					? (attachment.messageCodepage ?? codepage)
+					: undefined
 			return {
 				name: name ?? FALLBACK_ATTACHMENT_NAME,
-				bytes: this.#burnFolder(storage, true, true),
+				bytes: this.#burnFolder(storage, true, inherited),
 			}
 		}
 		const entry = attachment.entry === undefined ? undefined : this.#properties[attachment.entry]
 		const bytes =
 			storage !== undefined
-				? this.#burnFolder(storage, false, false)
+				? this.#burnFolder(storage, false, undefined)
 				: entry === undefined
 					? new Uint8Array(0)
 					: this.#readEntry(entry)
@@ -454,7 +483,7 @@ export class MSG implements MSGInterface {
 		const steps: Array<{ readonly sector: number; readonly next: number }> = []
 		while (steps.length < this.#sbatCount) {
 			const startIndex = steps.at(-1)?.next ?? this.#sbatStart
-			if (startIndex === 0 || startIndex === MSG_END_OF_CHAIN) break
+			if (startIndex === MSG_END_OF_CHAIN) break
 			this.#trackSector(visited, startIndex, 'SBAT', this.#totalSectors, 'total sector count')
 			steps.push({ sector: startIndex, next: this.#nextBlock(startIndex) })
 		}
@@ -644,7 +673,82 @@ export class MSG implements MSGInterface {
 				}
 			}
 		}
-		props[nodeIndex] = { ...node, children }
+		// burnCFB writes siblings in MS-CFB name order, so a parse reads them in that order whatever the tree's shape
+		props[nodeIndex] = {
+			...node,
+			children: children.toSorted((left, right) =>
+				compareCFBName(props[left]?.name ?? '', props[right]?.name ?? ''),
+			),
+		}
+	}
+
+	// === Sector ownership (MS-CFB: each sector and mini sector belongs to one chain)
+
+	// runs once, before any stream read: the root's mini-stream container, which sits on the FAT
+	// whatever its size, and every stream the tree reaches with a positive size claim exactly the
+	// sectors their sizes need, so every later walk stays inside them; every read finds its entry
+	// through the tree, so an entry outside it is never read and claims nothing
+	#claimSectors(): void {
+		this.#claims = new Int32Array(this.#totalSectors)
+		this.#miniClaims = new Int32Array(this.#sbat.length * this.#bigBlockLength)
+		for (const index of this.#reachEntries(0)) {
+			const entry = this.#properties[index]
+			if (entry === undefined || entry.size <= 0) continue
+			if (index > 0 && entry.category !== MSG_CATEGORY_DOCUMENT) continue
+			if (entry.size > this.#byteLength) {
+				throw new MSGError('MALFORMED', 'Directory entry size exceeds file bounds', {
+					index,
+					size: entry.size,
+					byteLength: this.#byteLength,
+				})
+			}
+			this.#claimChain(index, entry, index > 0 && entry.size < MSG_MINI_STREAM_CUTOFF)
+		}
+	}
+
+	#claimChain(index: number, entry: MSGDirectoryEntry, mini: boolean): void {
+		const claims = mini ? this.#miniClaims : this.#claims
+		const count = Math.ceil(entry.size / (mini ? MSG_MINI_SECTOR_SIZE : this.#bigBlockSize))
+		const visited = new Set<number>()
+		let sector = entry.start
+		for (let link = 0; link < count; link++) {
+			if (sector < 0 || sector >= claims.length) {
+				throw new MSGError(
+					'MALFORMED',
+					`Directory entry ${index} chain ends at link ${link} of the ${count} its size needs`,
+					{ index, sector, link, count, mini },
+				)
+			}
+			this.#trackSector(
+				visited,
+				sector,
+				mini ? 'Small block' : 'Entry block',
+				claims.length,
+				mini ? 'mini-FAT capacity' : 'total sector count',
+			)
+			const owner = claims[sector] ?? 0
+			if (owner !== 0) {
+				throw new MSGError(
+					'MALFORMED',
+					`Directory entry ${index} claims ${mini ? 'mini sector' : 'sector'} ${sector}, which entry ${owner - 1} holds`,
+					{ index, sector, owner: owner - 1, mini },
+				)
+			}
+			claims[sector] = index + 1
+			sector = link + 1 < count ? this.#nextLink(sector, mini) : sector
+		}
+	}
+
+	// #buildHierarchy refused a cycle and bounded the depth, so this recursion ends
+	#reachEntries(index: number): readonly number[] {
+		return [
+			index,
+			...(this.#properties[index]?.children ?? []).flatMap((child) => this.#reachEntries(child)),
+		]
+	}
+
+	#nextLink(sector: number, mini: boolean): number {
+		return mini ? this.#nextBlockSmall(sector) : this.#nextBlock(sector)
 	}
 
 	// === Big Block Table (mini-stream container chain)
@@ -652,14 +756,18 @@ export class MSG implements MSGInterface {
 	#buildBigBlockTable(): number[] {
 		const rootProp = this.#properties[0]
 		if (rootProp === undefined) return []
+		return this.#walkChain(rootProp.start, Math.ceil(rootProp.size / this.#bigBlockSize), false)
+	}
 
+	// walks the `count` links #claimSectors admitted from `start`, and reads no link past the last
+	#walkChain(start: number, count: number, mini: boolean): number[] {
 		const steps: Array<{ readonly sector: number; readonly next: number }> = []
-		const visited = new Set<number>()
-		while (true) {
-			const nextBlock = steps.at(-1)?.next ?? rootProp.start
-			if (nextBlock === MSG_END_OF_CHAIN) break
-			this.#trackSector(visited, nextBlock, 'Big block', this.#totalSectors, 'total sector count')
-			steps.push({ sector: nextBlock, next: this.#nextBlock(nextBlock) })
+		while (steps.length < count) {
+			const sector = steps.at(-1)?.next ?? start
+			steps.push({
+				sector,
+				next: steps.length + 1 < count ? this.#nextLink(sector, mini) : MSG_END_OF_CHAIN,
+			})
 		}
 		return steps.map((step) => step.sector)
 	}
@@ -695,70 +803,27 @@ export class MSG implements MSGInterface {
 	}
 
 	#smallBlockChain(entry: MSGDirectoryEntry): number[] {
-		const steps: Array<{ readonly sector: number; readonly next: number }> = []
-		const visited = new Set<number>()
-		// the mini-FAT lives in this.#sbat's big sectors, each holding
-		// bigBlockLength int32 entries - that flat entry count, not the
-		// file's big-sector count, bounds a legitimate mini-stream chain
-		const capacity = this.#sbat.length * this.#bigBlockLength
-		while (true) {
-			const next = steps.at(-1)?.next ?? entry.start
-			if (next === MSG_END_OF_CHAIN) break
-			if (next < 0 || next >= capacity) {
-				throw new MSGError('MALFORMED', `Small block index ${next} exceeds mini-FAT capacity`, {
-					sector: next,
-					capacity,
-				})
-			}
-			this.#trackSector(visited, next, 'Small block', capacity, 'mini-FAT capacity')
-			steps.push({ sector: next, next: this.#nextBlockSmall(next) })
-		}
-		return steps.map((step) => step.sector)
+		return this.#walkChain(entry.start, Math.ceil(entry.size / MSG_MINI_SECTOR_SIZE), true)
 	}
 
+	// #claimSectors admitted the size and the chain of every stream entry this reads
 	#readEntry(entry: MSGDirectoryEntry): Uint8Array {
 		if (entry.size <= 0) return new Uint8Array(0)
-		if (entry.size > this.#byteLength) {
-			throw new MSGError('MALFORMED', 'Directory entry size exceeds file bounds', {
-				size: entry.size,
-				byteLength: this.#byteLength,
-			})
-		}
-
 		if (entry.size < MSG_MINI_STREAM_CUTOFF) {
-			const chain = this.#smallBlockChain(entry)
-			if (chain.length === 1) {
-				const result = new Uint8Array(entry.size)
-				this.#readSmallBlockData(entry.start, entry.size, result, 0)
-				return result
-			} else if (chain.length > 1) {
-				return this.#readSmallChainData(entry, chain)
-			}
-			return new Uint8Array(0)
+			return this.#readSmallChainData(entry, this.#smallBlockChain(entry))
 		}
-
-		// Large block reading
-		const steps: Array<{
-			readonly next: number
-			readonly position: number
-			readonly bytes: Uint8Array
-		}> = []
 		const result = new Uint8Array(entry.size)
-		const visited = new Set<number>()
-
-		while (true) {
-			const nextBlock = steps.at(-1)?.next ?? entry.start
-			const position = steps.length * this.#bigBlockSize
-			const remaining = entry.size - position
-			if (remaining < 1) break
-			this.#trackSector(visited, nextBlock, 'Entry block', this.#totalSectors, 'total sector count')
-			const start = this.#blockOffset(nextBlock)
-			const partSize = Math.min(remaining, this.#bigBlockSize)
+		const chain = this.#walkChain(entry.start, Math.ceil(entry.size / this.#bigBlockSize), false)
+		for (const [index, sector] of chain.entries()) {
+			const position = index * this.#bigBlockSize
+			const start = this.#blockOffset(sector)
+			const partSize = Math.min(entry.size - position, this.#bigBlockSize)
 			this.#assertBounds(start, partSize)
-			const src = new Uint8Array(this.#view.buffer, this.#view.byteOffset + start, partSize)
-			steps.push({ bytes: src.slice(), position, next: this.#nextBlock(nextBlock) })
+			result.set(
+				new Uint8Array(this.#view.buffer, this.#view.byteOffset + start, partSize),
+				position,
+			)
 		}
-		for (const step of steps) result.set(step.bytes, step.position)
 		return result
 	}
 
@@ -1139,12 +1204,13 @@ export class MSG implements MSGInterface {
 
 	// === Burner Entry Assembly (CFB reconstitution for top-level burn and embedded MSG)
 
+	// `embedded` burns an embedded message's storage standalone, carrying `codepage` when it is set
 	#burnFolder(
 		folder: MSGDirectoryEntry,
-		padTopLevelPropertyStream: boolean,
-		includeRootNameId: boolean,
+		embedded: boolean,
+		codepage: number | undefined,
 	): Uint8Array {
-		const tree = this.#collectBurnerEntries(folder, 1, padTopLevelPropertyStream, includeRootNameId)
+		const tree = this.#collectBurnerEntries(folder, 1, embedded, codepage)
 		return burnCFB([
 			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: tree.children },
 			...tree.entries,
@@ -1155,8 +1221,8 @@ export class MSG implements MSGInterface {
 	#collectBurnerEntries(
 		folder: MSGDirectoryEntry,
 		start: number,
-		padPropertyStream: boolean,
-		includeRootNameId: boolean,
+		embedded: boolean,
+		codepage: number | undefined,
 	): { readonly children: readonly number[]; readonly entries: readonly MSGBurnerEntry[] } {
 		const members = (folder.children ?? []).flatMap((index) => {
 			const child = this.#properties[index]
@@ -1165,18 +1231,18 @@ export class MSG implements MSGInterface {
 		const streams = members
 			.filter((child) => child.category === MSG_CATEGORY_DOCUMENT)
 			.map((child): MSGBurnerEntry => {
-				const padded = padPropertyStream && child.name === '__properties_version1.0'
+				const padded = embedded && child.name === '__properties_version1.0'
 				return {
 					name: child.name,
 					category: MSG_CATEGORY_DOCUMENT,
 					provider: padded
-						? this.#readPaddedEntry.bind(this, child)
+						? this.#readPaddedEntry.bind(this, child, codepage)
 						: this.#readEntry.bind(this, child),
-					length: padded ? child.size + 8 : child.size,
+					length: padded ? child.size + (codepage === undefined ? 8 : 24) : child.size,
 				}
 			})
 		// an embedded message carries no __nameid_version1.0 of its own, so a standalone burn takes the root's
-		const named = includeRootNameId
+		const named = embedded
 			? (this.#properties[0]?.children ?? []).flatMap((index) => {
 					const child = this.#properties[index]
 					return child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID
@@ -1195,7 +1261,7 @@ export class MSG implements MSGInterface {
 		}> = []
 		for (const storage of storages) {
 			const index = steps.at(-1)?.end ?? start + streams.length
-			const tree = this.#collectBurnerEntries(storage, index + 1, false, false)
+			const tree = this.#collectBurnerEntries(storage, index + 1, false, undefined)
 			steps.push({
 				index,
 				end: index + 1 + tree.entries.length,
@@ -1216,11 +1282,19 @@ export class MSG implements MSGInterface {
 		}
 	}
 
-	#readPaddedEntry(entry: MSGDirectoryEntry): Uint8Array {
+	// widens an embedded message's 24-byte property header to the top-level 32 bytes, then appends
+	// PidTagMessageCodepage (0x3FFD0003, PT_LONG, flags readable and writable) when `codepage` is set
+	#readPaddedEntry(entry: MSGDirectoryEntry, codepage: number | undefined): Uint8Array {
 		const source = this.#readEntry(entry)
-		const target = new Uint8Array(source.length + 8)
+		const target = new Uint8Array(source.length + (codepage === undefined ? 8 : 24))
 		target.set(source.subarray(0, 24), 0)
 		target.set(source.subarray(24), 32)
+		if (codepage !== undefined) {
+			const view = new DataView(target.buffer)
+			view.setUint32(target.length - 16, MSG_TAG_MESSAGE_CODEPAGE, true)
+			view.setUint32(target.length - 12, MSG_PROPERTY_FLAGS, true)
+			view.setUint32(target.length - 8, codepage, true)
+		}
 		return target
 	}
 }

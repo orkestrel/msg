@@ -1,6 +1,6 @@
 import type { MIMEPart } from '@src/core'
 import { describe, it, expect } from 'vitest'
-import { isMSGError, MIME_MAX_DEPTH, parseContentId, parseMIMEPart } from '@src/core'
+import { EML_MAX_BYTES, isMSGError, MIME_MAX_DEPTH, parseContentId, parseMIMEPart } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
 
@@ -233,6 +233,27 @@ describe('parseMIMEPart', () => {
 			expect(isMSGError(thrown) && thrown.context?.depth).toBe(depth)
 		},
 	)
+
+	it('throws MSGError RANGE for bytes past EML_MAX_BYTES', () => {
+		const thrown = captureError(() => parseMIMEPart(new Uint8Array(EML_MAX_BYTES + 1)))
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context?.byteLength).toBe(EML_MAX_BYTES + 1)
+	})
+
+	it('parses bytes at EML_MAX_BYTES', () => {
+		const bytes = new Uint8Array(EML_MAX_BYTES)
+		bytes.set(asciiBytes('\r\n'))
+		expect(parseMIMEPart(bytes).body.length).toBe(EML_MAX_BYTES - 2)
+	})
+
+	it('splits at a boundary shaped like an encoded word, read literally (RFC 2047 § 5)', () => {
+		const boundary = '=?utf-8?q?mix?='
+		const raw = buildEml(
+			[['Content-Type', `multipart/mixed; boundary="${boundary}"`]],
+			`--${boundary}\r\nContent-Type: text/plain\r\n\r\nHello\r\n--${boundary}--`,
+		)
+		expect(parseMIMEPart(raw).parts.map((part) => part.body)).toEqual([asciiBytes('Hello')])
+	})
 
 	it('parses nesting at the maximum depth', () => {
 		expect(() => parseMIMEPart(buildNestedMultipart(MIME_MAX_DEPTH))).not.toThrow()

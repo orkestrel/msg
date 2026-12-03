@@ -38,6 +38,7 @@ import {
 	extractAddresses,
 	extractRTFHTML,
 	formatEmailAddress,
+	removeComments,
 	resolveCodepage,
 } from './helpers.js'
 
@@ -442,7 +443,7 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
 	const attachments = (fields.attachments ?? []).flatMap((attachment, index) => {
 		const extracted = attempt(() => reader.attachment(index))
 		if (!extracted.success) return []
-		const id = (attachment.contentId ?? '').replace(/^<|>$/g, '').trim()
+		const id = (attachment.contentId ?? '').trim().replace(/^<|>$/g, '').trim()
 		const shaped: EmailAttachment = {
 			name: extracted.value.name,
 			mimeType: attachment.mimeType ?? 'application/octet-stream',
@@ -479,7 +480,7 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  * children. A `text/plain` or `text/html` part, or a part with no type, whose disposition is not
  * `attachment` is body text, decoded in its `charset`; the texts of one type join in order. Every
  * other part is one attachment carrying its transfer-decoded bytes, its lowercase type, and `id`
- * when it carries a `Content-ID`, without its angle brackets and surrounding whitespace. A part
+ * when it carries a `Content-ID`, without its comments, angle brackets, and surrounding whitespace. A part
  * {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never descends into it,
  * because its parts belong to the enclosed message. An attachment's name is the `filename`
  * parameter, else the `name` parameter, else, for an enclosed message with a subject, that
@@ -524,7 +525,9 @@ export function extractMessage(part: MIMEPart): EmailMessage {
 		}
 		// Only an enclosed part reaches this line with a child: the enclosed message's root.
 		const subject = decodeMIMEWords(leaf.parts[0]?.headers.get('subject')?.value ?? '')
-		const id = (leaf.headers.get('content-id')?.value ?? '').replace(/^<|>$/g, '').trim()
+		const id = removeComments(leaf.headers.get('content-id')?.value ?? '')
+			.replace(/^<|>$/g, '')
+			.trim()
 		const attachment: EmailAttachment = {
 			name:
 				disposition?.params.get('filename') ??

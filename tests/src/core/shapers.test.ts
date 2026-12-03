@@ -114,6 +114,7 @@ const CONTENT_IDS: ReadonlyArray<readonly [string, string | undefined]> = [
 	['<part1.abc@example.test>', 'part1.abc@example.test'],
 	['bare@example.test', 'bare@example.test'],
 	['< spaced@example.test >', 'spaced@example.test'],
+	[' <outer@example.test> ', 'outer@example.test'],
 	['<>', undefined],
 ]
 const UNNAMED_LEAVES: readonly string[] = [
@@ -822,6 +823,20 @@ describe('extractMessage', () => {
 		const [attachment] = extractMessage(parseMIMEPart(raw)).attachments
 		expect(attachment?.id).toBe(expected)
 		expect(attachment !== undefined && 'id' in attachment).toBe(expected !== undefined)
+	})
+
+	it.each([
+		['<logo@example.test> (company logo)', 'logo@example.test'],
+		['(company logo) <logo@example.test>', 'logo@example.test'],
+	])('reads the Content-ID %j without its comment as the id %j', (contentId, expected) => {
+		const raw = buildEml(
+			[
+				['Content-Type', 'image/png'],
+				['Content-ID', contentId],
+			],
+			'PNG',
+		)
+		expect(extractMessage(parseMIMEPart(raw)).attachments[0]?.id).toBe(expected)
 	})
 
 	it('omits the id of an attachment with no Content-ID', () => {

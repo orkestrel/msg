@@ -352,8 +352,8 @@ export interface MIMEPart {
  * - `name` — attachment file name
  * - `mimeType` — MIME content type
  * - `bytes` — raw binary content, whose `length` is the attachment's byte size
- * - `id` — the `Content-ID` without its angle brackets, or `PidTagAttachContentId`, when the
- *   source names one
+ * - `id` — the `Content-ID` without its comments and angle brackets, or `PidTagAttachContentId`
+ *   without its angle brackets, when the source names one
  */
 export interface EmailAttachment {
 	readonly name: string
@@ -479,9 +479,13 @@ export interface MSGInterface {
 	 * The index addresses the root message's attachments. An attachment that embeds a message
 	 * (`embedded`) burns its `0x3701000D` storage as a standalone `.msg`, named by the first
 	 * non-empty of `fileName`, `fileNameShort`, the embedded subject with `.msg` appended, the
-	 * display name with `.msg` appended, and `FALLBACK_ATTACHMENT_NAME`. An attachment that holds
-	 * that storage without embedding a message burns the storage as its own compound file. Every
-	 * other attachment reads its `entry` stream, or zero bytes when it has none.
+	 * display name with `.msg` appended, and `FALLBACK_ATTACHMENT_NAME`. When the embedded message
+	 * carries no `PidTagMessageCodepage` of its own and a storage that holds it does, the burn
+	 * appends that codepage to the standalone file's property stream, so the file decodes its
+	 * `PT_STRING8` values as the parse did; a codepage that only `options.encoding` supplies is
+	 * never written. An attachment that holds that storage without embedding a message burns the
+	 * storage as its own compound file. Every other attachment reads its `entry` stream, or zero
+	 * bytes when it has none.
 	 *
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content

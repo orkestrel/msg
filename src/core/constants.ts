@@ -258,6 +258,18 @@ export const MSG_FIELD_NAMES: Readonly<Record<string, string>> = Object.freeze({
 })
 
 /**
+ * Names the property tag of `PidTagMessageCodepage` (`0x3FFD0003`, `PT_LONG`), which a standalone
+ * burn of an embedded message appends with the codepage it inherits.
+ */
+export const MSG_TAG_MESSAGE_CODEPAGE = 0x3ffd0003
+
+/**
+ * Names the flags of a property entry the burn appends: readable and writable (`0x06`), per
+ * MS-OXMSG § 2.4.2.1.
+ */
+export const MSG_PROPERTY_FLAGS = 0x06
+
+/**
  * Maps a compound tag's full 8-character hex to its fully-qualified field name.
  */
 export const MSG_FIELD_FULL_NAMES: Readonly<Record<string, string>> = Object.freeze({
@@ -572,6 +584,30 @@ export const MIME_PARAMETER_HEADERS: readonly string[] = Object.freeze([
 ])
 
 /**
+ * Lists the lowercase parameter names whose plain value `extractMIMEHeader` reads through
+ * `decodeMIMEWords`: `name` and `filename`.
+ *
+ * @remarks
+ * RFC 2047 § 5 admits no encoded word in a parameter, but common mail software writes one in a
+ * file name. Every other parameter, `boundary` and `charset` included, keeps its literal value.
+ */
+export const MIME_WORD_PARAMETERS: readonly string[] = Object.freeze(['name', 'filename'])
+
+/**
+ * Maps each byte to its value in the Base64 alphabet (RFC 2045 § 6.8) as the character code at
+ * that byte's index: 0 to 63 for an alphabet byte, and 64 for every other byte.
+ *
+ * @remarks
+ * A string holds the table because no caller can change a string.
+ */
+export const MIME_BASE64_VALUES = Array.from({ length: 256 }, (_, byte) => {
+	const value = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.indexOf(
+		String.fromCharCode(byte),
+	)
+	return String.fromCharCode(value === -1 ? 64 : value)
+}).join('')
+
+/**
  * Lists the lowercase MIME types of a part that encloses one whole message, which
  * `parseMIMEPart` parses as the part's one child: `message/rfc822` and `message/global`.
  *
@@ -618,3 +654,13 @@ export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([
  * Guards against a pathological or malformed MIME tree driving unbounded recursion.
  */
 export const MIME_MAX_DEPTH = 50
+
+/**
+ * Caps the byte length `parseMIMEPart` accepts at the longest string V8 builds (536870888 code
+ * units), the shortest such limit among the hosts msg supports.
+ *
+ * @remarks
+ * Every string the `.eml` parse decodes is no longer than the bytes it reads, so an input within
+ * the cap never meets the host's string length limit.
+ */
+export const EML_MAX_BYTES = 536_870_888

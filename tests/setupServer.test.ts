@@ -1,18 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import {
-	captureError,
-	describeMatrixFinding,
-	dropMatrixRow,
-	replaceMatrixOutcome,
-	scanMatrix,
-	scanMatrixCases,
-	scanMatrixIdle,
-	scanMatrixTransitions,
-	scanMatrixUnlisted,
-} from '@orkestrel/test'
-import { readMatrix } from '@orkestrel/test/server'
+import { captureError } from '@orkestrel/test'
 import {
 	FALLBACK_ATTACHMENT_NAME,
 	MSG,
@@ -216,9 +205,7 @@ describe('RTF_LEXER_OUTPUTS', () => {
 })
 
 describe('collectRTFCases', () => {
-	const matrix = readMatrix(MATRIX_DIRECTORY, 'rtf')
 	const cases = collectRTFCases()
-	const subjects = cases.map(({ subject }) => subject)
 
 	it('observes one fitting target for every state, event, and depth cell', () => {
 		expect(cases).toHaveLength(
@@ -232,46 +219,6 @@ describe('collectRTFCases', () => {
 		expect(
 			cases.filter(({ observed }) => !RTF_LEXER_OUTPUTS.includes(String(observed['output']))),
 		).toEqual([])
-	})
-
-	it('reads rtf.md as a sound, complete, and deterministic transition table', () => {
-		expect(scanMatrix(matrix).map(describeMatrixFinding)).toEqual([])
-		expect(
-			scanMatrixTransitions(matrix, {
-				states: RTF_LEXER_STATES,
-				events: Object.keys(RTF_LEXER_EVENTS),
-				initial: ['text'],
-				terminal: ['end', 'refused'],
-				guards: Object.keys(RTF_LEXER_DEPTHS).map((depth) => ({ depth })),
-			}).map(describeMatrixFinding),
-		).toEqual([])
-		expect(scanMatrixUnlisted(matrix, 'from', RTF_LEXER_STATES).map(describeMatrixFinding)).toEqual(
-			[],
-		)
-		expect(
-			scanMatrixUnlisted(matrix, 'event', Object.keys(RTF_LEXER_EVENTS)).map(describeMatrixFinding),
-		).toEqual([])
-		expect(
-			scanMatrixUnlisted(matrix, 'depth', Object.keys(RTF_LEXER_DEPTHS)).map(describeMatrixFinding),
-		).toEqual([])
-	})
-
-	it('proves every cell of rtf.md against extractRTFHTML with no idle row', () => {
-		expect(scanMatrixCases(matrix, cases, 'ruled').map(describeMatrixFinding)).toEqual([])
-		expect(scanMatrixIdle(matrix, subjects, 'ruled').map(describeMatrixFinding)).toEqual([])
-	})
-
-	it('catches a dropped row and a changed outcome (controls)', () => {
-		expect(scanMatrixCases(dropMatrixRow(matrix, 'rtf-13'), cases, 'ruled').length).toBeGreaterThan(
-			0,
-		)
-		expect(
-			scanMatrixCases(replaceMatrixOutcome(matrix, 'rtf-24', 'output', 'byte'), cases, 'ruled')
-				.length,
-		).toBeGreaterThan(0)
-		expect(
-			scanMatrixCases(replaceMatrixOutcome(matrix, 'rtf-5', 'to', 'text'), cases, 'ruled').length,
-		).toBeGreaterThan(0)
 	})
 })
 

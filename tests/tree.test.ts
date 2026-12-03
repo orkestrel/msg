@@ -9,6 +9,7 @@ import {
 	scanMatrixCases,
 	scanMatrixIdle,
 	scanMatrixSpoken,
+	scanMatrixTransitions,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
 import { listMatrices, readMatrix } from '@orkestrel/test/server'
@@ -20,8 +21,12 @@ import {
 	MSG_CONDITIONS,
 	MSG_INPUT_FORMS,
 	MSG_SPOKEN_RULES,
+	RTF_LEXER_DEPTHS,
+	RTF_LEXER_EVENTS,
+	RTF_LEXER_STATES,
 	buildMsgSubject,
 	collectMsgCases,
+	collectRTFCases,
 } from './setupServer.js'
 
 describe('the msg decision matrix', () => {
@@ -97,6 +102,52 @@ describe('the msg decision matrix', () => {
 				[{ label: 'planted', subject: buildMsgSubject({ condition: 'unknown' }), observed: {} }],
 				'ruled',
 			).length,
+		).toBeGreaterThan(0)
+	})
+})
+
+describe('the rtf lexer matrix', () => {
+	const matrix = readMatrix(MATRIX_DIRECTORY, 'rtf')
+	const cases = collectRTFCases()
+	const subjects = cases.map(({ subject }) => subject)
+
+	it('reads rtf.md as a sound, complete, and deterministic transition table', () => {
+		expect(scanMatrix(matrix).map(describeMatrixFinding)).toEqual([])
+		expect(
+			scanMatrixTransitions(matrix, {
+				states: RTF_LEXER_STATES,
+				events: Object.keys(RTF_LEXER_EVENTS),
+				initial: ['text'],
+				terminal: ['end', 'refused'],
+				guards: Object.keys(RTF_LEXER_DEPTHS).map((depth) => ({ depth })),
+			}).map(describeMatrixFinding),
+		).toEqual([])
+		expect(scanMatrixUnlisted(matrix, 'from', RTF_LEXER_STATES).map(describeMatrixFinding)).toEqual(
+			[],
+		)
+		expect(
+			scanMatrixUnlisted(matrix, 'event', Object.keys(RTF_LEXER_EVENTS)).map(describeMatrixFinding),
+		).toEqual([])
+		expect(
+			scanMatrixUnlisted(matrix, 'depth', Object.keys(RTF_LEXER_DEPTHS)).map(describeMatrixFinding),
+		).toEqual([])
+	})
+
+	it('proves every cell of rtf.md against extractRTFHTML with no idle row', () => {
+		expect(scanMatrixCases(matrix, cases, 'ruled').map(describeMatrixFinding)).toEqual([])
+		expect(scanMatrixIdle(matrix, subjects, 'ruled').map(describeMatrixFinding)).toEqual([])
+	})
+
+	it('catches a dropped row and a changed outcome (controls)', () => {
+		expect(scanMatrixCases(dropMatrixRow(matrix, 'rtf-13'), cases, 'ruled').length).toBeGreaterThan(
+			0,
+		)
+		expect(
+			scanMatrixCases(replaceMatrixOutcome(matrix, 'rtf-24', 'output', 'byte'), cases, 'ruled')
+				.length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixCases(replaceMatrixOutcome(matrix, 'rtf-5', 'to', 'text'), cases, 'ruled').length,
 		).toBeGreaterThan(0)
 	})
 })
