@@ -1,10 +1,12 @@
 import type { MatrixCase, MatrixSubject } from '@orkestrel/test'
+import type { MSGBurnerEntry } from '@src/core'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isSuccess } from '@orkestrel/contract'
 import { captureError, resolveRoot } from '@orkestrel/test'
 import {
+	FALLBACK_ATTACHMENT_NAME,
 	MIME_MAX_DEPTH,
 	MSG,
 	MSG_BURNER_NAME_MAX,
@@ -951,6 +953,304 @@ export function buildCompressedRTF(
 		rtf.length,
 		magic,
 	)
+}
+
+// === MSG builders
+
+/** Describes one stream, which carries `bytes`, or one storage, which carries `children`, of a compound file. */
+export interface CompoundNode {
+	readonly name: string
+	readonly bytes?: Uint8Array
+	readonly children?: readonly CompoundNode[]
+}
+
+/**
+ * Describes one MSG message, attachment, or recipient object for {@link buildMessageNodes}.
+ *
+ * @remarks
+ * - `streams` — variable-size values, each the property tag its `__substg1.0_` stream names and
+ *   the stream's bytes
+ * - `properties` — fixed-size values, each the property tag and the 8 value bytes the property
+ *   stream carries
+ * - `object` — the storage an attachment carries as `__substg1.0_3701000D`: an embedded message,
+ *   or a custom storage whose own `nodes` stand in for an OLE object
+ * - `nodes` — further raw streams and storages, such as a `__nameid_version1.0` storage
+ */
+export interface MessageFixture {
+	readonly streams?: ReadonlyArray<readonly [number, Uint8Array]>
+	readonly properties?: ReadonlyArray<readonly [number, Uint8Array]>
+	readonly recipients?: readonly MessageFixture[]
+	readonly attachments?: readonly MessageFixture[]
+	readonly object?: MessageFixture
+	readonly nodes?: readonly CompoundNode[]
+}
+
+/** Describes one named property for {@link buildNameStorage}: a numeric `lid` or a string `name` in a property set. */
+export interface NamedPropertyFixture {
+	readonly set: string
+	readonly lid?: number
+	readonly name?: string
+}
+
+/** Maps a property this suite writes to its MAPI property tag, type included. */
+export const PROPERTY_TAGS = Object.freeze({
+	subject: 0x0037001f,
+	subjectString8: 0x0037001e,
+	senderName: 0x0c1a001f,
+	senderSMTPAddress: 0x5d01001f,
+	body: 0x1000001f,
+	deliveryTime: 0x0e060040,
+	messageCodepage: 0x3ffd0003,
+	displayName: 0x3001001f,
+	displayNameString8: 0x3001001e,
+	recipientType: 0x0c150003,
+	smtpAddress: 0x39fe001f,
+	attachMethod: 0x37050003,
+	attachData: 0x37010102,
+	fileName: 0x3707001f,
+	fileNameString8: 0x3707001e,
+	fileNameShort: 0x3704001f,
+	mimeType: 0x370e001f,
+	contentId: 0x3712001f,
+	hidden: 0x7ffe000b,
+})
+
+/** Holds the PSETID_Appointment property set GUID, which `appointmentStart` (long id 0x820D) belongs to. */
+export const PSETID_APPOINTMENT = '00062002-0000-0000-c000-000000000046'
+
+/** Encodes text as a NUL-terminated UTF-16LE `PT_UNICODE` stream. */
+export function encodeUnicodeValue(text: string): Uint8Array {
+	return new Uint8Array(Buffer.from(`${text}\0`, 'utf16le'))
+}
+
+/** Encodes the 8 value bytes of a fixed-size property: a little-endian 32-bit low and high word. */
+export function encodeFixedValue(low: number, high = 0): Uint8Array {
+	const bytes = new Uint8Array(8)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, low >>> 0, true)
+	view.setUint32(4, high >>> 0, true)
+	return bytes
+}
+
+/** Encodes a date as the 8 value bytes of a `PT_SYSTIME` FILETIME: 100-ns ticks since 1601-01-01. */
+export function encodeFileTimeValue(date: Date): Uint8Array {
+	const ticks = (BigInt(date.getTime()) + 11644473600000n) * 10000n
+	return encodeFixedValue(Number(ticks & 0xffffffffn), Number(ticks >> 32n))
+}
+
+/** Encodes a UUID string in the mixed-endian layout a Microsoft GUID stream stores. */
+export function encodeMicrosoftUUID(text: string): Uint8Array {
+	const hex = text.replaceAll('-', '')
+	const bytes = Uint8Array.from({ length: 16 }, (_, index) =>
+		Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16),
+	)
+	return Uint8Array.from(
+		[3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15],
+		(index) => bytes[index] ?? 0,
+	)
+}
+
+/**
+ * Collects the burner entries of a compound-file node list, flattened depth-first from index
+ * `start`, and the indices of the list's own nodes among them.
+ */
+export function collectCompoundEntries(
+	nodes: readonly CompoundNode[],
+	start: number,
+): { readonly children: readonly number[]; readonly entries: readonly MSGBurnerEntry[] } {
+	const steps: Array<{
+		readonly index: number
+		readonly end: number
+		readonly entries: readonly MSGBurnerEntry[]
+	}> = []
+	for (const node of nodes) {
+		const index = steps.at(-1)?.end ?? start
+		const bytes = node.bytes ?? new Uint8Array(0)
+		const tree =
+			node.children === undefined
+				? { children: [], entries: [] }
+				: collectCompoundEntries(node.children, index + 1)
+		const entry: MSGBurnerEntry =
+			node.children === undefined
+				? {
+						name: node.name,
+						category: MSG_CATEGORY_DOCUMENT,
+						length: bytes.length,
+						provider: readPayload.bind(undefined, bytes),
+					}
+				: { name: node.name, category: MSG_CATEGORY_DIRECTORY, length: 0, children: tree.children }
+		steps.push({ index, end: index + 1 + tree.entries.length, entries: [entry, ...tree.entries] })
+	}
+	return {
+		children: steps.map((step) => step.index),
+		entries: steps.flatMap((step) => step.entries),
+	}
+}
+
+/** Builds a compound file whose root storage holds the given nodes, through `burnCFB`. */
+export function buildCompoundFile(nodes: readonly CompoundNode[]): Uint8Array {
+	const tree = collectCompoundEntries(nodes, 1)
+	return burnCFB([
+		{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: tree.children },
+		...tree.entries,
+	])
+}
+
+/**
+ * Builds the streams and storages of one MSG object: its property stream after a `headerSize`
+ * header (32 for the top-level message, 24 for an embedded one, 8 for an attachment or a
+ * recipient), its value streams, its recipient and attachment storages, its object storage, and
+ * its raw nodes.
+ */
+export function buildMessageNodes(
+	fixture: MessageFixture,
+	headerSize: number,
+): readonly CompoundNode[] {
+	const properties = fixture.properties ?? []
+	const stream = new Uint8Array(headerSize + 16 * properties.length)
+	const view = new DataView(stream.buffer)
+	for (const [index, [tag, value]] of properties.entries()) {
+		view.setUint32(headerSize + index * 16, tag >>> 0, true)
+		view.setUint32(headerSize + index * 16 + 4, 0x06, true)
+		stream.set(value.subarray(0, 8), headerSize + index * 16 + 8)
+	}
+	return [
+		{ name: '__properties_version1.0', bytes: stream },
+		...(fixture.streams ?? []).map(([tag, bytes]) => ({
+			name: `__substg1.0_${(tag >>> 0).toString(16).toUpperCase().padStart(8, '0')}`,
+			bytes,
+		})),
+		...(fixture.recipients ?? []).map((recipient, index) => ({
+			name: `__recip_version1.0_#${index.toString(16).toUpperCase().padStart(8, '0')}`,
+			children: buildMessageNodes(recipient, 8),
+		})),
+		...(fixture.attachments ?? []).map((attachment, index) => ({
+			name: `__attach_version1.0_#${index.toString(16).toUpperCase().padStart(8, '0')}`,
+			children: buildMessageNodes(attachment, 8),
+		})),
+		...(fixture.object === undefined
+			? []
+			: [{ name: '__substg1.0_3701000D', children: buildMessageNodes(fixture.object, 24) }]),
+		...(fixture.nodes ?? []),
+	]
+}
+
+/** Builds a top-level `.msg` file from a message fixture. */
+export function buildMessageFile(fixture: MessageFixture): Uint8Array {
+	return buildCompoundFile(buildMessageNodes(fixture, 32))
+}
+
+/**
+ * Builds an attachment that embeds a message: `PidTagAttachMethod` `afEmbeddedMessage` (5), the
+ * given attachment streams, and the message as its object storage.
+ */
+export function embedMessage(
+	message: MessageFixture,
+	streams: ReadonlyArray<readonly [number, Uint8Array]> = [],
+): MessageFixture {
+	return {
+		properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(5)]],
+		streams,
+		object: message,
+	}
+}
+
+/**
+ * Lists the naming cases of an embedding attachment, each row the case, the attachment's own
+ * streams, the embedded message's subject, and the name the attachment reads.
+ */
+export const EMBEDDED_NAMES: ReadonlyArray<
+	readonly [string, ReadonlyArray<readonly [number, Uint8Array]>, string | undefined, string]
+> = Object.freeze([
+	[
+		'its long file name ahead of its short one, the subject, and the display name',
+		[
+			[PROPERTY_TAGS.fileName, encodeUnicodeValue('long.msg')],
+			[PROPERTY_TAGS.fileNameShort, encodeUnicodeValue('SHORT.MSG')],
+			[PROPERTY_TAGS.displayName, encodeUnicodeValue('Shown')],
+		],
+		'Topic',
+		'long.msg',
+	],
+	[
+		'its short file name ahead of the subject and the display name',
+		[
+			[PROPERTY_TAGS.fileNameShort, encodeUnicodeValue('SHORT.MSG')],
+			[PROPERTY_TAGS.displayName, encodeUnicodeValue('Shown')],
+		],
+		'Topic',
+		'SHORT.MSG',
+	],
+	[
+		'the embedded subject with .msg ahead of the display name',
+		[[PROPERTY_TAGS.displayName, encodeUnicodeValue('Shown')]],
+		'Topic',
+		'Topic.msg',
+	],
+	[
+		'its display name with .msg when the embedded message has no subject',
+		[[PROPERTY_TAGS.displayName, encodeUnicodeValue('Shown')]],
+		undefined,
+		'Shown.msg',
+	],
+	['the fallback name when nothing names it', [], undefined, FALLBACK_ATTACHMENT_NAME],
+])
+
+/** Encodes a string-stream fragment that holds one length-prefixed UTF-16LE name at an offset. */
+export function encodeNameString(name: string, offset: number): Uint8Array {
+	const text = new Uint8Array(Buffer.from(name, 'utf16le'))
+	const bytes = new Uint8Array(offset + 4 + text.length)
+	new DataView(bytes.buffer).setUint32(offset, text.length, true)
+	bytes.set(text, offset + 4)
+	return bytes
+}
+
+/**
+ * Builds a `__nameid_version1.0` storage naming property `0x8000 + index` for each fixture: its
+ * GUID stream lists each set apart from PS_MAPI and PS_PUBLIC_STRINGS once, its entry stream holds
+ * a numeric entry (kind bit 0) for a `lid` and a string entry (kind bit 1) for a `name`, and its
+ * string stream holds each name, length-prefixed and 4-byte aligned, unless `strings` replaces it.
+ */
+export function buildNameStorage(
+	properties: readonly NamedPropertyFixture[],
+	strings?: Uint8Array,
+): CompoundNode {
+	const sets = [...new Set(properties.map((property) => property.set))]
+	const names = properties.map((property) =>
+		property.name === undefined
+			? new Uint8Array(0)
+			: new Uint8Array(Buffer.from(property.name, 'utf16le')),
+	)
+	const sizes = names.map((name) => (name.length === 0 ? 0 : (4 + name.length + 3) & ~3))
+	const offsets = sizes.map((_, index) =>
+		sizes.slice(0, index).reduce((sum, size) => sum + size, 0),
+	)
+	const table = new Uint8Array(sizes.reduce((sum, size) => sum + size, 0))
+	const entries = new Uint8Array(8 * properties.length)
+	const view = new DataView(entries.buffer)
+	for (const [index, property] of properties.entries()) {
+		const offset = offsets[index] ?? 0
+		const name = names[index] ?? new Uint8Array(0)
+		const kind = property.name === undefined ? 0 : 1
+		view.setUint32(index * 8, property.name === undefined ? (property.lid ?? 0) : offset, true)
+		view.setUint16(index * 8 + 4, ((3 + sets.indexOf(property.set)) << 1) | kind, true)
+		view.setUint16(index * 8 + 6, index, true)
+		if (name.length > 0) {
+			new DataView(table.buffer).setUint32(offset, name.length, true)
+			table.set(name, offset + 4)
+		}
+	}
+	return {
+		name: '__nameid_version1.0',
+		children: [
+			{
+				name: '__substg1.0_00020102',
+				bytes: Uint8Array.from(sets.flatMap((set) => [...encodeMicrosoftUUID(set)])),
+			},
+			{ name: '__substg1.0_00030102', bytes: entries },
+			{ name: '__substg1.0_00040102', bytes: strings ?? table },
+		],
+	}
 }
 
 /**

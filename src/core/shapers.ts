@@ -6,7 +6,7 @@ import type {
 	MSGBurnerLiteEntry,
 	MSGSourceInterface,
 } from './types.js'
-import { isNonNegativeInteger } from '@orkestrel/contract'
+import { attempt, isNonNegativeInteger } from '@orkestrel/contract'
 import {
 	FALLBACK_ATTACHMENT_NAME,
 	MIME_ENCLOSED_TYPES,
@@ -407,9 +407,12 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
  * corrupt attachment is skipped rather than fatal.
  *
  * @remarks
- * Each attachment is read independently: a throw from the source's `attachment` call is caught and
- * that attachment alone is skipped, so the rest of the message still parses. This containment
- * keeps one damaged attachment stream from failing the whole message extraction.
+ * Every attachment the field data lists reaches `attachments` in order, a hidden one and one that
+ * embeds a message included, each carrying the `name` and `bytes` the source's `attachment` call
+ * reads and `id` when `contentId` (`PidTagAttachContentId`) holds one, without its angle brackets
+ * and surrounding whitespace. Each attachment is read independently: a throw from the source's
+ * `attachment` call is caught and that attachment alone is skipped, so the rest of the message
+ * still parses.
  *
  * @param reader - A parsed MSG source exposing field data and attachment access
  * @returns Structured EmailMessage
@@ -433,24 +436,18 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
 	const parsed = rawDate === undefined ? undefined : new Date(rawDate)
 	const date = parsed === undefined || isNaN(parsed.getTime()) ? undefined : parsed
 
-	const attachments: EmailAttachment[] = []
-	const attachmentFields = fields.attachments ?? []
-	for (const [i, attachment] of attachmentFields.entries()) {
-		if (attachment === undefined) continue
-		if (attachment.attachmentHidden === true) continue
-		if (attachment.embedded === true) continue
-		try {
-			const extracted = reader.attachment(i)
-			attachments.push({
-				name: extracted.name,
-				mimeType: attachment.mimeType ?? 'application/octet-stream',
-				bytes: extracted.bytes,
-			})
-		} catch {
-			// A single corrupt attachment stream must not fail the whole message.
-			continue
+	const attachments = (fields.attachments ?? []).flatMap((attachment, index) => {
+		const extracted = attempt(() => reader.attachment(index))
+		if (!extracted.success) return []
+		const id = (attachment.contentId ?? '').replace(/^<|>$/g, '').trim()
+		const shaped: EmailAttachment = {
+			name: extracted.value.name,
+			mimeType: attachment.mimeType ?? 'application/octet-stream',
+			bytes: extracted.value.bytes,
+			...(id === '' ? {} : { id }),
 		}
-	}
+		return [shaped]
+	})
 
 	return {
 		from,

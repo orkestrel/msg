@@ -217,6 +217,7 @@ export const MSG_FIELD_NAMES: Readonly<Record<string, string>> = Object.freeze({
 	// attachment specific
 	'3703': 'extension',
 	'3704': 'fileNameShort',
+	'3705': 'attachMethod',
 	'3707': 'fileName',
 	'3712': 'contentId',
 	'370e': 'mimeType',

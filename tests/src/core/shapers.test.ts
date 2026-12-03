@@ -1066,6 +1066,39 @@ describe('extractMessageFromMSG', () => {
 		expect(message.attachments).toEqual([])
 	})
 
+	it('keeps a hidden attachment and one that embeds a message, in order, with the bytes the source reads', () => {
+		const fields: MSGFieldData = {
+			category: 'msg',
+			attachments: [
+				{ category: 'attachment', attachmentHidden: true, mimeType: 'image/png' },
+				{ category: 'attachment', embedded: true, nested: { category: 'msg', subject: 'Inner' } },
+				{ category: 'attachment' },
+			],
+		}
+		const message = extractMessageFromMSG({
+			parse: () => fields,
+			attachment: (index) => ({ name: `a${index}`, bytes: Uint8Array.of(index) }),
+		})
+
+		expect(message.attachments).toStrictEqual([
+			{ name: 'a0', mimeType: 'image/png', bytes: Uint8Array.of(0) },
+			{ name: 'a1', mimeType: 'application/octet-stream', bytes: Uint8Array.of(1) },
+			{ name: 'a2', mimeType: 'application/octet-stream', bytes: Uint8Array.of(2) },
+		])
+	})
+
+	it.each(CONTENT_IDS)('reads the contentId %s as the id %s', (contentId, id) => {
+		const message = extractMessageFromMSG({
+			parse: () => ({ category: 'msg', attachments: [{ category: 'attachment', contentId }] }),
+			attachment: () => ({ name: 'logo.png', bytes: new Uint8Array(0) }),
+		})
+
+		expect(message.attachments[0]?.id).toBe(id)
+		expect(message.attachments[0] !== undefined && 'id' in message.attachments[0]).toBe(
+			id !== undefined,
+		)
+	})
+
 	it.each(MSG_HTML_SOURCES)('reads %s', (_, fields, html) => {
 		const message = extractMessageFromMSG({
 			parse: () => fields,

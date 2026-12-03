@@ -384,8 +384,9 @@ export interface EmailMessage {
  *
  * @remarks
  * - `format` — detected file format ('eml' or 'msg')
- * - `messages` — extracted messages, the file's root message first; for `.eml` input, each
- *   message a part `MIME_ENCLOSED_TYPES` lists encloses follows, depth-first in document order
+ * - `messages` — extracted messages, the file's root message first, then, depth-first in document
+ *   order, each message a part `MIME_ENCLOSED_TYPES` lists encloses for `.eml` input, and each
+ *   message an attachment embeds (`PidTagAttachMethod` `afEmbeddedMessage`) for `.msg` input
  */
 export interface EmailChain {
 	readonly format: EmailFormat

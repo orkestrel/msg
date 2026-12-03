@@ -12,6 +12,7 @@ import type {
 	MSGInterface,
 	MSGInput,
 	EmailInput,
+	EmailMessage,
 	MSGOptions,
 	EmailChain,
 	MSGFieldData,
@@ -21,7 +22,6 @@ import type {
 	MSGFieldAccumulator,
 	MSGNameIdEntry,
 	MSGBurnerEntry,
-	MSGSourceInterface,
 } from './types.js'
 import {
 	isArrayBuffer,
@@ -74,6 +74,7 @@ import {
 	MSG_MAPI_RECIPIENT_BCC,
 	MSG_BURNER_NAME_MAX,
 	MSG_MAX_HIERARCHY_DEPTH,
+	FALLBACK_ATTACHMENT_NAME,
 	FALLBACK_CHARSET,
 } from './constants.js'
 import {
@@ -86,6 +87,7 @@ import {
 	fileTimeToUTCString,
 	toHexLower,
 	readMicrosoftUUID,
+	resolveCodepage,
 } from './helpers.js'
 import { parseMIMEPart } from './parsers.js'
 import { burnCFB, collectMessages, extractMessageFromMSG } from './shapers.js'
@@ -131,8 +133,7 @@ export class MSG implements MSGInterface {
 	#properties: MSGDirectoryEntry[] = []
 	#bigBlockTable: number[] = []
 	#fields: MSGFieldData | undefined
-	#privatePidToKeyed: Record<number, MSGNameIdEntry> = {}
-	#innerMSGDirectories: Record<number, MSGDirectoryEntry> = {}
+	#named: ReadonlyMap<number, MSGNameIdEntry> = new Map()
 
 	/**
 	 * Creates and eagerly parses an MSG/EML instance.
@@ -193,18 +194,11 @@ export class MSG implements MSGInterface {
 			this.#sbat = this.#readSbat()
 			this.#properties = this.#readProperties(this.#propertyStart)
 			this.#bigBlockTable = this.#buildBigBlockTable()
-			this.#privatePidToKeyed = {}
-			this.#innerMSGDirectories = {}
+			this.#named = this.#readNamedProperties()
 
 			const fields = this.#extractFields()
 			this.#fields = fields
-
-			const source: MSGSourceInterface = {
-				parse: this.#readFields.bind(this),
-				attachment: this.attachment.bind(this),
-			}
-			const message = extractMessageFromMSG(source)
-			this.#chain = { format: 'msg', messages: [message] }
+			this.#chain = { format: 'msg', messages: this.#collectMessages(fields) }
 		} else {
 			this.#chain = { format: 'eml', messages: collectMessages(parseMIMEPart(bytes)) }
 		}
@@ -249,45 +243,7 @@ export class MSG implements MSGInterface {
 	 * and for every index when the parsed format is `'eml'`
 	 */
 	attachment(index: number): MSGAttachment {
-		if (this.#fields === undefined) {
-			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
-		}
-
-		const attachments = this.#fields.attachments
-		if (attachments === undefined || index < 0 || index >= attachments.length) {
-			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
-		}
-
-		const attach = attachments[index]
-		if (attach === undefined) {
-			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
-		}
-		if (attach.embedded === true && isNumber(attach.folder)) {
-			const name = isString(attach.name) ? attach.name : 'embedded'
-			const directory = this.#innerMSGDirectories[attach.folder]
-			const content =
-				directory === undefined ? new Uint8Array(0) : this.#burnFolder(directory, true, true)
-			return { name: `${name}.msg`, bytes: content }
-		}
-
-		if (!isNumber(attach.entry) || attach.entry < 0 || attach.entry >= this.#properties.length) {
-			throw new MSGError('RANGE', 'Attachment has no valid data reference', { index })
-		}
-
-		const entry = this.#properties[attach.entry]
-		if (entry === undefined) {
-			throw new MSGError('RANGE', 'Attachment has no valid data reference', { index })
-		}
-		const content = this.#readEntry(entry)
-		const name = isString(attach.fileName)
-			? attach.fileName
-			: isString(attach.fileNameShort)
-				? attach.fileNameShort
-				: isString(attach.name)
-					? attach.name
-					: 'unknown'
-
-		return { name, bytes: content }
+		return this.#readAttachment(this.#fields?.attachments ?? [], index)
 	}
 
 	/**
@@ -312,15 +268,57 @@ export class MSG implements MSGInterface {
 		return this.#burnFolder(root, false, false)
 	}
 
-	// === Header Parsing
+	// === Messages
 
-	#readFields(): MSGFieldData {
-		const fields = this.#fields
-		if (fields === undefined) {
-			throw new MSGError('MALFORMED', 'MSG field data is unavailable')
-		}
-		return fields
+	// nesting stops where the directory walk's depth bound stopped the field tree
+	#collectMessages(fields: MSGFieldData): readonly EmailMessage[] {
+		const message = extractMessageFromMSG({
+			parse: () => fields,
+			attachment: (index: number) => this.#readAttachment(fields.attachments ?? [], index),
+		})
+		return [
+			message,
+			...(fields.attachments ?? []).flatMap((attachment) =>
+				attachment.nested === undefined ? [] : this.#collectMessages(attachment.nested),
+			),
+		]
 	}
+
+	#readAttachment(attachments: readonly MSGFieldData[], index: number): MSGAttachment {
+		const attachment = attachments[index]
+		if (attachment === undefined) {
+			throw new MSGError('RANGE', `Attachment index ${index} out of range`, { index })
+		}
+		const storage =
+			attachment.folder === undefined ? undefined : this.#properties[attachment.folder]
+		if (storage !== undefined && attachment.embedded === true) {
+			const subject = attachment.nested?.subject ?? ''
+			const display = attachment.name ?? ''
+			const name = [
+				attachment.fileName ?? '',
+				attachment.fileNameShort ?? '',
+				subject === '' ? '' : `${subject}.msg`,
+				display === '' ? '' : `${display}.msg`,
+			].find((candidate) => candidate !== '')
+			return {
+				name: name ?? FALLBACK_ATTACHMENT_NAME,
+				bytes: this.#burnFolder(storage, true, true),
+			}
+		}
+		const entry = attachment.entry === undefined ? undefined : this.#properties[attachment.entry]
+		const bytes =
+			storage !== undefined
+				? this.#burnFolder(storage, false, false)
+				: entry === undefined
+					? new Uint8Array(0)
+					: this.#readEntry(entry)
+		return {
+			name: attachment.fileName ?? attachment.fileNameShort ?? attachment.name ?? 'unknown',
+			bytes,
+		}
+	}
+
+	// === Header Parsing
 
 	#parseHeader(): void {
 		if (!isMSGFile(this.#view)) {
@@ -771,14 +769,64 @@ export class MSG implements MSGInterface {
 		if (root === undefined) {
 			throw new MSGError('MALFORMED', 'MSG file has no root directory entry')
 		}
+		return this.#toFieldData(this.#readStorage(root, 'msg', 32, FALLBACK_CHARSET))
+	}
 
-		const fields: MSGFieldAccumulator = {
-			category: 'msg',
-			attachments: [],
-			recipients: [],
+	// the property stream reads first: its messageCodepage decodes every PT_STRING8 stream beside it
+	#readStorage(
+		storage: MSGDirectoryEntry,
+		category: MSGFieldAccumulator['category'],
+		headerSize: number,
+		inherited: string,
+	): MSGFieldAccumulator {
+		const children = (storage.children ?? []).flatMap((index) => {
+			const child = this.#properties[index]
+			return child === undefined ? [] : [{ index, child }]
+		})
+		const streams = children.filter(({ child }) => child.category === MSG_CATEGORY_DOCUMENT)
+		const storages = children.filter(({ child }) => child.category === MSG_CATEGORY_DIRECTORY)
+		const properties = streams.find(({ child }) => child.name === '__properties_version1.0')
+		const fixed =
+			properties === undefined ? [] : this.#readPropertyStream(properties.child, headerSize)
+		const codepage = fixed.find(([key]) => key === 'messageCodepage')?.[1]
+		const label =
+			this.#options.encoding ?? (isNumber(codepage) ? resolveCodepage(codepage) : inherited)
+		const documents = streams.filter(({ child }) => child.name.startsWith(MSG_PREFIX_DOCUMENT))
+		const data = documents.find(
+			({ child }) => this.#readTag(child).slice(0, 4) === MSG_FIELD_CLASS_ATTACHMENT_DATA,
+		)
+		const values = documents.flatMap(({ child }) =>
+			child === data?.child ? [] : this.#readDocument(child, label),
+		)
+		const object = storages.find(
+			({ child }) => this.#readTag(child).slice(4) === MSG_FIELD_DIR_TYPE_INNER_MSG,
+		)
+		// PidTagAttachMethod afEmbeddedMessage (MS-OXCMSG § 2.2.2.9); afStorage shares the storage name
+		const embedded =
+			object !== undefined && fixed.some(([key, value]) => key === 'attachMethod' && value === 5)
+		return {
+			...Object.fromEntries([...fixed, ...values]),
+			category,
+			...(category === 'msg'
+				? {
+						attachments: storages.flatMap(({ child }) =>
+							child.name.startsWith(MSG_PREFIX_ATTACHMENT)
+								? [this.#readStorage(child, 'attachment', 8, label)]
+								: [],
+						),
+						recipients: storages.flatMap(({ child }) =>
+							child.name.startsWith(MSG_PREFIX_RECIPIENT)
+								? [this.#readStorage(child, 'recipient', 8, label)]
+								: [],
+						),
+					}
+				: {}),
+			...(data === undefined ? {} : { entry: data.index, length: data.child.size }),
+			...(object === undefined ? {} : { folder: object.index }),
+			...(embedded
+				? { embedded: true, nested: this.#readStorage(object.child, 'msg', 24, label) }
+				: {}),
 		}
-		this.#processDirectory(root, fields, 32)
-		return this.#toFieldData(fields)
 	}
 
 	// narrows an unknown-typed mutable field to a string
@@ -947,159 +995,68 @@ export class MSG implements MSGInterface {
 		return fields
 	}
 
-	#processDirectory(
-		entry: MSGDirectoryEntry,
-		fields: MSGFieldAccumulator,
-		headerSize: number,
-	): void {
-		const children = entry.children
-		if (children === undefined) return
-
-		// Process sub-folders first
-		for (const childIndex of children.values()) {
-			if (childIndex === undefined) continue
-			const child = this.#properties[childIndex]
-			if (child === undefined) continue
-
-			if (child.category === MSG_CATEGORY_DIRECTORY) {
-				this.#processSubDirectory(child, childIndex, fields)
-			}
-		}
-
-		// Process document streams
-		for (const childIndex of children.values()) {
-			if (childIndex === undefined) continue
-			const child = this.#properties[childIndex]
-			if (child === undefined) continue
-
-			if (child.category === MSG_CATEGORY_DOCUMENT) {
-				if (child.name.indexOf(MSG_PREFIX_DOCUMENT) === 0) {
-					this.#processDocument(child, childIndex, fields)
-				} else if (child.name === '__properties_version1.0') {
-					this.#processPropertyStream(child, headerSize, fields)
-				}
-			}
-		}
+	// the property tag a `__substg1.0_` name carries, as eight lowercase hex digits
+	#readTag(entry: MSGDirectoryEntry): string {
+		return entry.name
+			.substring(MSG_PREFIX_DOCUMENT.length + 2, MSG_PREFIX_DOCUMENT.length + 10)
+			.toLowerCase()
 	}
 
-	#processSubDirectory(
-		child: MSGDirectoryEntry,
-		childIndex: number,
-		fields: MSGFieldAccumulator,
-	): void {
-		if (child.name.indexOf(MSG_PREFIX_ATTACHMENT) === 0) {
-			const attachmentField: MSGFieldAccumulator = { category: 'attachment' }
-			Object.assign(fields, {
-				attachments: [...(fields.attachments ?? []), attachmentField],
-			})
-			this.#processDirectory(child, attachmentField, 8)
-		} else if (child.name.indexOf(MSG_PREFIX_RECIPIENT) === 0) {
-			const recipientField: MSGFieldAccumulator = { category: 'recipient' }
-			Object.assign(fields, {
-				recipients: [...(fields.recipients ?? []), recipientField],
-			})
-			this.#processDirectory(child, recipientField, 8)
-		} else if (child.name.indexOf(MSG_PREFIX_NAMEID) === 0) {
-			this.#processNameIdDirectory(child)
-		} else {
-			const fieldType = this.#getDirectoryFieldType(child)
-			if (fieldType === MSG_FIELD_DIR_TYPE_INNER_MSG) {
-				const innerFields: MSGFieldAccumulator = {
-					category: 'msg',
-					attachments: [],
-					recipients: [],
-				}
-				this.#processDirectory(child, innerFields, 8)
-				Object.assign(fields, {
-					nested: innerFields,
-					embedded: true,
-					folder: childIndex,
-				})
-				this.#innerMSGDirectories[childIndex] = child
-			}
-		}
-	}
-
-	#getDirectoryFieldType(entry: MSGDirectoryEntry): string {
-		const value = entry.name.substring(12).toLowerCase()
-		return value.substring(4, 8)
-	}
-
-	#processDocument(
-		entry: MSGDirectoryEntry,
-		entryIndex: number,
-		fields: MSGFieldAccumulator,
-	): void {
-		const value = entry.name.substring(12).toLowerCase()
-		const fieldClass = value.substring(0, 4)
-		const fieldType = value.substring(4, 8)
-
-		if (fieldClass === MSG_FIELD_CLASS_ATTACHMENT_DATA) {
-			Object.assign(fields, {
-				entry: entryIndex,
-				length: entry.size,
-			})
-			return
-		}
-
-		const bytes = this.#readEntry(entry)
-		this.#decodeAndAssign(fieldClass, fieldType, bytes, fields, false)
-	}
-
-	#processPropertyStream(
+	// fixed-size values only: a variable-size value lives in its own stream
+	#readPropertyStream(
 		entry: MSGDirectoryEntry,
 		headerSize: number,
-		fields: MSGFieldAccumulator,
-	): void {
+	): ReadonlyArray<readonly [string, unknown]> {
 		const bytes = this.#readEntry(entry)
-		if (bytes.length <= headerSize) return
-
-		const propView = new DataView(
-			bytes.buffer,
-			bytes.byteOffset + headerSize,
-			bytes.length - headerSize,
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+		const tags = Array.from(
+			{ length: Math.floor(Math.max(0, bytes.length - headerSize) / 16) },
+			(_, index) => view.getUint32(headerSize + index * 16, true),
 		)
-		const offsets = Array.from({ length: Math.floor(propView.byteLength / 16) }, (_, i) => i * 16)
-
-		for (const offset of offsets) {
-			const propertyTag = propView.getUint32(offset, true)
-			if (propertyTag === 0) break
-			// skip flags (4 bytes)
-
-			const valueBytes = new Uint8Array(bytes.buffer, bytes.byteOffset + headerSize + offset + 8, 8)
-
-			const fieldClass = toHexLower((propertyTag >>> 16) & 0xffff, 4)
-			const fieldType = toHexLower(propertyTag & 0xffff, 4)
-
-			this.#decodeAndAssign(fieldClass, fieldType, valueBytes, fields, true)
-		}
+		const end = tags.indexOf(0)
+		return tags.slice(0, end === -1 ? tags.length : end).flatMap((tag, index) => {
+			const hex = toHexLower(tag >>> 0, 8)
+			const decodeAs = MSG_FIELD_TYPES[hex.slice(4)]
+			if (decodeAs === 'string' || decodeAs === 'unicode' || decodeAs === 'binary') return []
+			const offset = headerSize + index * 16 + 8
+			return this.#decodePair(
+				tag,
+				hex,
+				this.#decodeValue(decodeAs, bytes.subarray(offset, offset + 8)),
+			)
+		})
 	}
 
-	#decodeAndAssign(
-		fieldClass: string,
-		fieldType: string,
-		bytes: Uint8Array,
-		fields: MSGFieldAccumulator,
-		insideProps: boolean,
-	): void {
-		const fullTag = `${fieldClass}${fieldType}`
-		const defaultKey = MSG_FIELD_FULL_NAMES[fullTag] ?? MSG_FIELD_NAMES[fieldClass]
-		const classValue = parseInt(fieldClass, 16)
-		const keyed =
-			isFiniteNumber(classValue) && classValue >= 0x8000
-				? this.#privatePidToKeyed[classValue]
-				: undefined
-		const resolved = keyed?.named
-			? keyed.name
-			: keyed?.set !== undefined && keyed.lid !== undefined
-				? (this.#resolvePidLid(keyed.set, keyed.lid) ?? defaultKey)
-				: defaultKey
-		const decodeAs = MSG_FIELD_TYPES[fieldType]
-		const decoded = this.#decodeValue(decodeAs, bytes)
+	#readDocument(
+		entry: MSGDirectoryEntry,
+		label: string,
+	): ReadonlyArray<readonly [string, unknown]> {
+		const tag = Number(`0x${this.#readTag(entry)}`)
+		if (!isFiniteNumber(tag)) return []
+		const hex = toHexLower(tag >>> 0, 8)
+		const decodeAs = MSG_FIELD_TYPES[hex.slice(4)]
+		const bytes = this.#readEntry(entry)
+		return this.#decodePair(
+			tag,
+			hex,
+			decodeAs === 'string'
+				? truncateAtNull(decodeText(bytes, label) ?? '')
+				: this.#decodeValue(decodeAs, bytes),
+		)
+	}
+
+	// keys a value by the name the package maps its tag (`hex`) to, never by a name the file supplies
+	#decodePair(
+		tag: number,
+		hex: string,
+		decoded: unknown,
+	): ReadonlyArray<readonly [string, unknown]> {
+		const named = this.#named.get(tag >>> 16)
 		const key =
-			insideProps && (decodeAs === 'string' || decodeAs === 'unicode' || decodeAs === 'binary')
-				? undefined
-				: resolved
+			named?.set !== undefined && named.lid !== undefined
+				? MSG_PIDLIDS[named.set]?.[named.lid]
+				: (MSG_FIELD_FULL_NAMES[hex] ?? MSG_FIELD_NAMES[hex.slice(0, 4)])
+		if (key === undefined) return []
 		const value =
 			key === 'role' && isNumber(decoded)
 				? decoded === MSG_MAPI_RECIPIENT_TO
@@ -1110,14 +1067,10 @@ export class MSG implements MSGInterface {
 							? ('bcc' satisfies MSGRecipientRole)
 							: decoded
 				: decoded
-
-		if (key !== undefined) Object.assign(fields, { [key]: value })
+		return [[key, value]]
 	}
 
 	#decodeValue(decodeAs: string | undefined, bytes: Uint8Array): unknown {
-		if (decodeAs === 'string') {
-			return truncateAtNull(decodeText(bytes, this.#options.encoding ?? FALLBACK_CHARSET) ?? '')
-		}
 		if (decodeAs === 'unicode') {
 			const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
 			return truncateAtNull(readUTF16String(view, 0, Math.floor(bytes.length / 2)))
@@ -1135,95 +1088,53 @@ export class MSG implements MSGInterface {
 		return bytes
 	}
 
-	#resolvePidLid(set: string, lid: number): string | undefined {
-		const propertyNames = MSG_PIDLIDS[set]
-		if (propertyNames === undefined) return undefined
-		return propertyNames[lid]
-	}
+	// === Named Property Mapping (__nameid_version1.0, MS-OXMSG § 2.2.3)
 
-	// === Named Property ID Resolution (__nameid_version1.0)
-
-	#processNameIdDirectory(dirEntry: MSGDirectoryEntry): void {
-		const children = dirEntry.children
-		if (children === undefined) return
-
-		const tables: Array<readonly [string, Uint8Array]> = []
-
-		for (const childIndex of children.values()) {
-			if (childIndex === undefined) continue
-			const child = this.#properties[childIndex]
-			if (child === undefined || child.category !== MSG_CATEGORY_DOCUMENT) continue
-			if (child.name.indexOf(MSG_PREFIX_DOCUMENT) !== 0) continue
-
-			const value = child.name.substring(12).toLowerCase()
-			const fieldClass = value.substring(0, 4)
-			const fieldType = value.substring(4, 8)
-
-			if (fieldClass === '0002' && fieldType === '0102') {
-				tables.push(['guid', this.#readEntry(child)])
-			} else if (fieldClass === '0003' && fieldType === '0102') {
-				tables.push(['entry', this.#readEntry(child)])
-			} else if (fieldClass === '0004' && fieldType === '0102') {
-				tables.push(['string', this.#readEntry(child)])
-			}
-		}
-
-		const lookup = new Map(tables)
-		const guidTable = lookup.get('guid')
-		const entryTable = lookup.get('entry')
-		const stringTable = lookup.get('string')
-		if (guidTable === undefined || entryTable === undefined || stringTable === undefined) return
-
-		this.#parseEntryStream(entryTable, guidTable, stringTable)
-	}
-
-	#parseEntryStream(entryTable: Uint8Array, guidTable: Uint8Array, stringTable: Uint8Array): void {
+	// a string-named entry maps to nothing, because only a name MSG_PIDLIDS holds keys a field
+	#readNamedProperties(): ReadonlyMap<number, MSGNameIdEntry> {
+		const storage = (this.#properties[0]?.children ?? [])
+			.map((index) => this.#properties[index])
+			.find(
+				(child) => child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID,
+			)
+		const streams = (storage?.children ?? []).flatMap((index) => {
+			const child = this.#properties[index]
+			return child?.category === MSG_CATEGORY_DOCUMENT && child.name.startsWith(MSG_PREFIX_DOCUMENT)
+				? [[this.#readTag(child), child] as const]
+				: []
+		})
+		const guids = streams.find(([tag]) => tag === '00020102')?.[1]
+		const entries = streams.find(([tag]) => tag === '00030102')?.[1]
+		if (guids === undefined || entries === undefined) return new Map()
+		const guidTable = this.#readEntry(guids)
+		const entryTable = this.#readEntry(entries)
 		const view = new DataView(entryTable.buffer, entryTable.byteOffset, entryTable.length)
-		const entryCount = Math.floor(entryTable.length / 8)
-
-		for (const i of Array.from({ length: entryCount }, (_, index) => index)) {
-			const offset = i * 8
-			const nameIdOrStringOffset = view.getUint32(offset, true)
-			const indexAndKind = view.getUint16(offset + 4, true)
-			const propertyIndex = view.getUint16(offset + 6, true)
-
-			const guidIndex = (indexAndKind >>> 1) & 0x7fff
-			const isStringProperty = (nameIdOrStringOffset & 1) !== 0
-
-			if (isStringProperty) {
-				const strView = new DataView(stringTable.buffer, stringTable.byteOffset, stringTable.length)
-				const strOffset = nameIdOrStringOffset >>> 0
-				if (strOffset + 4 <= stringTable.length) {
-					const numTextBytes = strView.getUint32(strOffset, true)
-					const charCount = Math.floor(numTextBytes / 2)
-					if (strOffset + 4 + numTextBytes <= stringTable.length) {
-						const name = readUTF16String(strView, strOffset + 4, charCount)
-						this.#privatePidToKeyed[0x8000 | propertyIndex] = {
-							named: true,
-							name,
-						}
-					}
-				}
-			} else {
-				const guidOffset = 16 * (guidIndex - 3)
-				const set =
-					guidIndex === 1
-						? '00020328-0000-0000-c000-000000000046'
-						: guidIndex === 2
-							? '00020329-0000-0000-c000-000000000046'
-							: guidOffset >= 0 && guidOffset + 16 <= guidTable.length
-								? readMicrosoftUUID(guidTable, guidOffset)
-								: undefined
-
-				if (set !== undefined) {
-					this.#privatePidToKeyed[0x8000 | propertyIndex] = {
-						named: false,
-						set,
-						lid: nameIdOrStringOffset,
-					}
-				}
-			}
-		}
+		const sets = [
+			undefined,
+			'00020328-0000-0000-c000-000000000046',
+			'00020329-0000-0000-c000-000000000046',
+			...Array.from({ length: Math.floor(guidTable.length / 16) }, (_, index) =>
+				readMicrosoftUUID(guidTable, 16 * index),
+			),
+		]
+		return new Map(
+			Array.from({ length: Math.floor(entryTable.length / 8) }, (_, index) => index * 8).flatMap(
+				(offset) => {
+					const indexAndKind = view.getUint16(offset + 4, true)
+					// the low bit of the index-and-kind field marks a string name (MS-OXMSG § 2.2.3.1.2)
+					if ((indexAndKind & 1) !== 0) return []
+					const set = sets[indexAndKind >>> 1]
+					return set === undefined
+						? []
+						: [
+								[
+									0x8000 | view.getUint16(offset + 6, true),
+									{ named: false, set, lid: view.getUint32(offset, true) },
+								] as const,
+							]
+				},
+			),
+		)
 	}
 
 	// === Burner Entry Assembly (CFB reconstitution for top-level burn and embedded MSG)
@@ -1233,92 +1144,75 @@ export class MSG implements MSGInterface {
 		padTopLevelPropertyStream: boolean,
 		includeRootNameId: boolean,
 	): Uint8Array {
-		const entries: MSGBurnerEntry[] = [
-			{
-				name: 'Root Entry',
-				category: MSG_CATEGORY_ROOT,
-				children: [],
-				length: 0,
-			},
-		]
-		this.#registerBurnerFolder(entries, 0, folder, padTopLevelPropertyStream, includeRootNameId)
-		return burnCFB(entries)
+		const tree = this.#collectBurnerEntries(folder, 1, padTopLevelPropertyStream, includeRootNameId)
+		return burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: tree.children },
+			...tree.entries,
+		])
 	}
 
-	#registerBurnerFolder(
-		entries: MSGBurnerEntry[],
-		parentIndex: number,
+	// flattens the entries below a folder depth-first from index `start`
+	#collectBurnerEntries(
 		folder: MSGDirectoryEntry,
+		start: number,
 		padPropertyStream: boolean,
 		includeRootNameId: boolean,
-	): void {
-		const children = folder.children
-		if (children === undefined) return
-
-		const parent = entries[parentIndex]
-		if (parent === undefined) {
-			throw new MSGError('BURN', 'Burner parent index is out of range', { parentIndex })
-		}
-		if (parent.children === undefined) return
-
-		// Register document streams
-		for (const childIndex of children.values()) {
-			if (childIndex === undefined) continue
-			const child = this.#properties[childIndex]
-			if (child === undefined || child.category !== MSG_CATEGORY_DOCUMENT) continue
-
-			const original = this.#readEntry.bind(this, child)
-			const size = child.size
-			const padded = padPropertyStream && child.name === '__properties_version1.0'
-			const provider = padded ? this.#readPaddedEntry.bind(this, child) : original
-			const length = padded ? size + 8 : size
-
-			this.#appendBurnerEntry(entries, parentIndex, {
-				name: child.name,
-				category: MSG_CATEGORY_DOCUMENT,
-				provider,
-				length,
-			})
-		}
-
-		// Include root __nameid_version1.0 when rebuilding an embedded MSG as a
-		// standalone file, because the embedded storage does not carry it itself.
-		if (includeRootNameId) {
-			const rootProp = this.#properties[0]
-			if (rootProp !== undefined && rootProp.children !== undefined) {
-				for (const rootChildIndex of rootProp.children.values()) {
-					if (rootChildIndex === undefined) continue
-					const rootChild = this.#properties[rootChildIndex]
-					if (
-						rootChild !== undefined &&
-						rootChild.category === MSG_CATEGORY_DIRECTORY &&
-						rootChild.name === MSG_PREFIX_NAMEID
-					) {
-						const subIndex = this.#appendBurnerEntry(entries, parentIndex, {
-							name: rootChild.name,
-							category: MSG_CATEGORY_DIRECTORY,
-							children: [],
-							length: 0,
-						})
-						this.#registerBurnerFolder(entries, subIndex, rootChild, false, false)
-					}
+	): { readonly children: readonly number[]; readonly entries: readonly MSGBurnerEntry[] } {
+		const members = (folder.children ?? []).flatMap((index) => {
+			const child = this.#properties[index]
+			return child === undefined ? [] : [child]
+		})
+		const streams = members
+			.filter((child) => child.category === MSG_CATEGORY_DOCUMENT)
+			.map((child): MSGBurnerEntry => {
+				const padded = padPropertyStream && child.name === '__properties_version1.0'
+				return {
+					name: child.name,
+					category: MSG_CATEGORY_DOCUMENT,
+					provider: padded
+						? this.#readPaddedEntry.bind(this, child)
+						: this.#readEntry.bind(this, child),
+					length: padded ? child.size + 8 : child.size,
 				}
-			}
-		}
-
-		// Register sub-directories
-		for (const childIndex of children.values()) {
-			if (childIndex === undefined) continue
-			const child = this.#properties[childIndex]
-			if (child === undefined || child.category !== MSG_CATEGORY_DIRECTORY) continue
-
-			const subIndex = this.#appendBurnerEntry(entries, parentIndex, {
-				name: child.name,
-				category: MSG_CATEGORY_DIRECTORY,
-				children: [],
-				length: 0,
 			})
-			this.#registerBurnerFolder(entries, subIndex, child, false, false)
+		// an embedded message carries no __nameid_version1.0 of its own, so a standalone burn takes the root's
+		const named = includeRootNameId
+			? (this.#properties[0]?.children ?? []).flatMap((index) => {
+					const child = this.#properties[index]
+					return child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID
+						? [child]
+						: []
+				})
+			: []
+		const storages = [
+			...named,
+			...members.filter((child) => child.category === MSG_CATEGORY_DIRECTORY),
+		]
+		const steps: Array<{
+			readonly index: number
+			readonly end: number
+			readonly entries: readonly MSGBurnerEntry[]
+		}> = []
+		for (const storage of storages) {
+			const index = steps.at(-1)?.end ?? start + streams.length
+			const tree = this.#collectBurnerEntries(storage, index + 1, false, false)
+			steps.push({
+				index,
+				end: index + 1 + tree.entries.length,
+				entries: [
+					{
+						name: storage.name,
+						category: MSG_CATEGORY_DIRECTORY,
+						length: 0,
+						children: tree.children,
+					},
+					...tree.entries,
+				],
+			})
+		}
+		return {
+			children: [...streams.map((_, offset) => start + offset), ...steps.map((step) => step.index)],
+			entries: [...streams, ...steps.flatMap((step) => step.entries)],
 		}
 	}
 
@@ -1328,23 +1222,5 @@ export class MSG implements MSGInterface {
 		target.set(source.subarray(0, 24), 0)
 		target.set(source.subarray(24), 32)
 		return target
-	}
-
-	#appendBurnerEntry(
-		entries: MSGBurnerEntry[],
-		parentIndex: number,
-		entry: MSGBurnerEntry,
-	): number {
-		const parent = entries[parentIndex]
-		if (parent === undefined || parent.children === undefined) {
-			throw new MSGError('BURN', 'Burner parent index is out of range', { parentIndex })
-		}
-		const index = entries.length
-		entries[parentIndex] = {
-			...parent,
-			children: [...parent.children, index],
-		}
-		entries.push(entry)
-		return index
 	}
 }

@@ -14,13 +14,36 @@ import {
 } from '@orkestrel/test'
 import { readMatrix } from '@orkestrel/test/server'
 import {
+	FALLBACK_ATTACHMENT_NAME,
 	MSG,
+	MSG_CATEGORY_DIRECTORY,
+	MSG_CATEGORY_DOCUMENT,
+	MSG_FIELD_TYPES,
+	MSG_PIDLIDS,
 	RTF_COMPRESSED_MAGIC,
 	RTF_MAX_DEPTH,
 	RTF_UNCOMPRESSED_MAGIC,
 	decompressRTF,
+	fileTimeToUTCString,
+	isMSGFile,
+	readMicrosoftUUID,
 } from '@src/core'
+import { asciiBytes } from './setup.js'
 import {
+	EMBEDDED_NAMES,
+	PROPERTY_TAGS,
+	PSETID_APPOINTMENT,
+	buildCompoundFile,
+	buildMessageFile,
+	buildMessageNodes,
+	buildNameStorage,
+	collectCompoundEntries,
+	embedMessage,
+	encodeFileTimeValue,
+	encodeFixedValue,
+	encodeMicrosoftUUID,
+	encodeNameString,
+	encodeUnicodeValue,
 	FIXTURES_ROOT,
 	MATRIX_DIRECTORY,
 	MSG_AREAS,
@@ -356,5 +379,211 @@ describe('buildHTMLMessage', () => {
 		expect(fields?.html).toBeUndefined()
 		expect(fields?.compressedRTF).toBeUndefined()
 		expect(fields?.internetCodepage).toBeUndefined()
+	})
+})
+
+describe('PROPERTY_TAGS', () => {
+	it('carries in every tag a property type MSG_FIELD_TYPES decodes', () => {
+		expect(
+			Object.values(PROPERTY_TAGS).filter(
+				(tag) => MSG_FIELD_TYPES[(tag & 0xffff).toString(16).padStart(4, '0')] === undefined,
+			),
+		).toEqual([])
+	})
+})
+
+describe('PSETID_APPOINTMENT', () => {
+	it('names the MSG_PIDLIDS set that maps long id 0x820D to appointmentStart', () => {
+		expect(MSG_PIDLIDS[PSETID_APPOINTMENT]?.[0x820d]).toBe('appointmentStart')
+	})
+})
+
+describe('encodeUnicodeValue', () => {
+	it('encodes text as NUL-terminated UTF-16LE', () => {
+		expect(Array.from(encodeUnicodeValue('Hé'))).toEqual([0x48, 0, 0xe9, 0, 0, 0])
+	})
+})
+
+describe('encodeFixedValue', () => {
+	it('writes the low and the high word little-endian, the high word defaulting to 0', () => {
+		expect(Array.from(encodeFixedValue(0x01020304, 5))).toEqual([4, 3, 2, 1, 5, 0, 0, 0])
+		expect(Array.from(encodeFixedValue(0xffffffff))).toEqual([255, 255, 255, 255, 0, 0, 0, 0])
+	})
+})
+
+describe('encodeFileTimeValue', () => {
+	it('encodes the FILETIME epoch as zero and a date as the ticks fileTimeToUTCString reads back', () => {
+		const date = new Date('2026-12-01T10:00:00Z')
+		const view = new DataView(encodeFileTimeValue(date).buffer)
+
+		expect(Array.from(encodeFileTimeValue(new Date('1601-01-01T00:00:00Z')))).toEqual(
+			Array.from({ length: 8 }, () => 0),
+		)
+		expect(fileTimeToUTCString(view.getUint32(0, true), view.getUint32(4, true))).toBe(
+			date.toUTCString(),
+		)
+	})
+})
+
+describe('encodeMicrosoftUUID', () => {
+	it('lays a UUID out mixed-endian, as readMicrosoftUUID reads it back', () => {
+		const bytes = encodeMicrosoftUUID('00062002-0000-0000-c000-000000000046')
+
+		expect(Array.from(bytes.subarray(0, 4))).toEqual([0x02, 0x20, 0x06, 0x00])
+		expect(readMicrosoftUUID(bytes, 0)).toBe('00062002-0000-0000-c000-000000000046')
+	})
+})
+
+describe('collectCompoundEntries', () => {
+	it('flattens nodes depth-first from the start index and lists the indices of the top nodes', () => {
+		const tree = collectCompoundEntries(
+			[
+				{ name: 'a', bytes: asciiBytes('x') },
+				{ name: 's', children: [{ name: 'b' }, { name: 't', children: [] }] },
+				{ name: 'c' },
+			],
+			1,
+		)
+
+		expect(tree.children).toEqual([1, 2, 5])
+		expect(tree.entries.map((entry) => [entry.name, entry.children])).toEqual([
+			['a', undefined],
+			['s', [3, 4]],
+			['b', undefined],
+			['t', []],
+			['c', undefined],
+		])
+		expect(tree.entries.map((entry) => entry.category)).toEqual([
+			MSG_CATEGORY_DOCUMENT,
+			MSG_CATEGORY_DIRECTORY,
+			MSG_CATEGORY_DOCUMENT,
+			MSG_CATEGORY_DIRECTORY,
+			MSG_CATEGORY_DOCUMENT,
+		])
+		expect(tree.entries[0]?.provider?.()).toStrictEqual(asciiBytes('x'))
+	})
+})
+
+describe('buildCompoundFile', () => {
+	it('burns a compound file whose root holds the given nodes', () => {
+		const bytes = buildCompoundFile([
+			{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') },
+		])
+
+		expect(isMSGFile(new DataView(bytes.buffer))).toBe(true)
+		expect(new MSG(bytes).fields?.subject).toBe('Built')
+	})
+})
+
+describe('buildMessageNodes', () => {
+	it('writes the property stream after the header the object kind takes, then its streams and storages', () => {
+		const nodes = buildMessageNodes(
+			{
+				properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+				streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('S')]],
+				recipients: [{}],
+				attachments: [{}, {}],
+				object: {},
+				nodes: [{ name: 'Extra' }],
+			},
+			24,
+		)
+		const stream = nodes[0]?.bytes ?? new Uint8Array(0)
+		const view = new DataView(stream.buffer)
+
+		expect(nodes.map((node) => node.name)).toEqual([
+			'__properties_version1.0',
+			'__substg1.0_0037001F',
+			'__recip_version1.0_#00000000',
+			'__attach_version1.0_#00000000',
+			'__attach_version1.0_#00000001',
+			'__substg1.0_3701000D',
+			'Extra',
+		])
+		expect(stream.length).toBe(24 + 16)
+		expect([view.getUint32(24, true), view.getUint32(32, true)]).toEqual([0x3ffd0003, 1251])
+		expect(nodes[5]?.children?.[0]?.bytes?.length).toBe(24)
+		expect(nodes[2]?.children?.[0]?.bytes?.length).toBe(8)
+	})
+})
+
+describe('buildMessageFile', () => {
+	it('builds a .msg file the parser reads the fixture fields from', () => {
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+				streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('Built')]],
+				attachments: [{ streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('a.txt')]] }],
+			}),
+		).fields
+
+		expect([fields?.subject, fields?.messageCodepage]).toEqual(['Built', 1251])
+		expect(fields?.attachments?.map((attachment) => attachment.fileName)).toEqual(['a.txt'])
+	})
+})
+
+describe('embedMessage', () => {
+	it('builds an attachment carrying afEmbeddedMessage, its streams, and the message as its object', () => {
+		const streams = [[PROPERTY_TAGS.fileName, encodeUnicodeValue('f.msg')]] as const
+		const attachment = embedMessage({ streams: [] }, streams)
+
+		expect(attachment.properties?.map(([tag, value]) => [tag, Array.from(value)])).toEqual([
+			[0x37050003, [5, 0, 0, 0, 0, 0, 0, 0]],
+		])
+		expect(attachment.streams).toBe(streams)
+		expect(attachment.object).toEqual({ streams: [] })
+		expect(embedMessage({}).streams).toEqual([])
+	})
+})
+
+describe('EMBEDDED_NAMES', () => {
+	it('lists one naming case per source, ending at the fallback name', () => {
+		expect(EMBEDDED_NAMES.map((row) => row[3])).toEqual([
+			'long.msg',
+			'SHORT.MSG',
+			'Topic.msg',
+			'Shown.msg',
+			FALLBACK_ATTACHMENT_NAME,
+		])
+	})
+})
+
+describe('encodeNameString', () => {
+	it('places a length-prefixed UTF-16LE name at the offset', () => {
+		expect(Array.from(encodeNameString('ab', 1))).toEqual([0, 4, 0, 0, 0, 0x61, 0, 0x62, 0])
+	})
+})
+
+describe('buildNameStorage', () => {
+	it('writes a GUID, an entry, and a string stream, the kind bit set for a string name alone', () => {
+		const storage = buildNameStorage([
+			{ set: PSETID_APPOINTMENT, lid: 0x820d },
+			{ set: PSETID_APPOINTMENT, name: 'x' },
+			{ set: '00020386-0000-0000-c000-000000000046', name: 'yz' },
+		])
+		const [guids, entries, strings] = storage.children ?? []
+
+		expect(storage.name).toBe('__nameid_version1.0')
+		expect([guids?.name, entries?.name, strings?.name]).toEqual([
+			'__substg1.0_00020102',
+			'__substg1.0_00030102',
+			'__substg1.0_00040102',
+		])
+		expect(
+			[0, 16].map((offset) => readMicrosoftUUID(guids?.bytes ?? new Uint8Array(0), offset)),
+		).toEqual([PSETID_APPOINTMENT, '00020386-0000-0000-c000-000000000046'])
+		expect(Array.from(entries?.bytes ?? [])).toEqual([
+			0x0d, 0x82, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 8, 0, 0, 0, 9, 0, 2, 0,
+		])
+		expect(Array.from(strings?.bytes ?? [])).toEqual([
+			2, 0, 0, 0, 0x78, 0, 0, 0, 4, 0, 0, 0, 0x79, 0, 0x7a, 0,
+		])
+	})
+
+	it('writes the string stream it is given in place of its own', () => {
+		const strings = encodeNameString('n', 1)
+		const storage = buildNameStorage([{ set: PSETID_APPOINTMENT, lid: 1 }], strings)
+
+		expect(storage.children?.[2]?.bytes).toBe(strings)
 	})
 })

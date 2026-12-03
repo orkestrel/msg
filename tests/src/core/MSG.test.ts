@@ -23,7 +23,21 @@ import {
 	withByteOffset,
 	bigBlockSizeOf,
 } from '../../setup.js'
-import { buildCompressedRTF, buildHTMLMessage, readFixture } from '../../setupServer.js'
+import {
+	EMBEDDED_NAMES,
+	PROPERTY_TAGS,
+	PSETID_APPOINTMENT,
+	buildCompressedRTF,
+	buildHTMLMessage,
+	buildMessageFile,
+	buildNameStorage,
+	embedMessage,
+	encodeFileTimeValue,
+	encodeFixedValue,
+	encodeNameString,
+	encodeUnicodeValue,
+	readFixture,
+} from '../../setupServer.js'
 
 // Mirrors src/core/MSG.ts 1:1, as `.claude/rules/tests.md` § Test contract requires:
 // the single MSG class parses both .eml (RFC 2822 / MIME) and .msg (CFB/OLE2) input
@@ -145,17 +159,291 @@ describe('MSG — eml input', () => {
 // === msg parsing — happy path across all four fixtures
 
 describe('MSG — msg input', () => {
-	it.each(['test.msg', 'attachmentFiles.msg', 'msgInMsg.msg', 'unicode1.msg'])(
-		'parses %s into a "msg" chain with defined fields',
-		(name) => {
-			const msg = new MSG(toArrayBuffer(readFixture(name)))
+	it.each([
+		['test.msg', 1],
+		['attachmentFiles.msg', 1],
+		['msgInMsg.msg', 2],
+		['unicode1.msg', 1],
+	] as const)('parses %s into a "msg" chain of %i messages with defined fields', (name, count) => {
+		const msg = new MSG(toArrayBuffer(readFixture(name)))
 
-			expect(msg.chain.format).toBe('msg')
-			expect(msg.chain.messages.length).toBe(1)
-			expect(msg.fields).toBeDefined()
-			expect(msg.fields?.category).toBe('msg')
-		},
-	)
+		expect(msg.chain.format).toBe('msg')
+		expect(msg.chain.messages).toHaveLength(count)
+		expect(msg.fields).toBeDefined()
+		expect(msg.fields?.category).toBe('msg')
+	})
+})
+
+describe('MSG — embedded messages', () => {
+	it('chains the message msgInMsg.msg embeds after the root, with its own subject, sender, and text', () => {
+		const msg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
+		const inner = requireValue(msg.chain.messages[1])
+
+		expect(msg.chain.messages[0]?.subject).toBe('I have attachments!')
+		expect(inner.subject).toBe('Microsoft Outlook テスト メッセージ')
+		expect(inner.from).toBe('Microsoft Outlook <xmailuser@xmailserver.test>')
+		expect(inner.text).toContain('Microsoft Outlook')
+	})
+
+	it('keeps the embedding attachment among the root attachments as the standalone file attachment() burns', () => {
+		const msg = new MSG(toArrayBuffer(readFixture('msgInMsg.msg')))
+		const index = (msg.fields?.attachments ?? []).findIndex((field) => field.embedded === true)
+		const burned = msg.attachment(index)
+		const kept = requireValue(msg.chain.messages[0]?.attachments[index])
+
+		expect(kept.name).toBe(burned.name)
+		expect(kept.bytes).toStrictEqual(burned.bytes)
+		expect(new MSG(kept.bytes).chain.messages[0]?.subject).toBe(msg.chain.messages[1]?.subject)
+	})
+
+	it('chains two levels of embedding and two sibling embedded messages depth-first in document order', () => {
+		const bytes = buildMessageFile({
+			streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('Root')]],
+			attachments: [
+				embedMessage({
+					streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('First')]],
+					attachments: [
+						embedMessage({ streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('Deep')]] }),
+					],
+				}),
+				{ streams: [[PROPERTY_TAGS.attachData, asciiBytes('plain')]] },
+				embedMessage({ streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('Second')]] }),
+			],
+		})
+		const { messages } = new MSG(bytes).chain
+
+		expect(messages.map((message) => message.subject)).toEqual(['Root', 'First', 'Deep', 'Second'])
+		expect(
+			messages.map((message) => message.attachments.map((attachment) => attachment.name)),
+		).toEqual([['First.msg', 'unknown', 'Second.msg'], ['Deep.msg'], [], []])
+	})
+
+	it('reads an embedded message own recipients, attachments, and the date its 24-byte property header precedes', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				embedMessage({
+					properties: [
+						[PROPERTY_TAGS.deliveryTime, encodeFileTimeValue(new Date('2026-12-01T10:00:00Z'))],
+					],
+					streams: [[PROPERTY_TAGS.body, encodeUnicodeValue('inner text')]],
+					recipients: [
+						{
+							properties: [[PROPERTY_TAGS.recipientType, encodeFixedValue(1)]],
+							streams: [
+								[PROPERTY_TAGS.displayName, encodeUnicodeValue('Ann')],
+								[PROPERTY_TAGS.smtpAddress, encodeUnicodeValue('ann@example.test')],
+							],
+						},
+					],
+					attachments: [
+						{
+							streams: [
+								[PROPERTY_TAGS.fileName, encodeUnicodeValue('inner.txt')],
+								[PROPERTY_TAGS.attachData, asciiBytes('inner bytes')],
+							],
+						},
+					],
+				}),
+			],
+		})
+		const inner = requireValue(new MSG(bytes).chain.messages[1])
+
+		expect(inner.date?.toISOString()).toBe('2026-12-01T10:00:00.000Z')
+		expect(inner.text).toBe('inner text')
+		expect(inner.to).toEqual(['Ann <ann@example.test>'])
+		expect(
+			inner.attachments.map((attachment) => [attachment.name, attachment.bytes]),
+		).toStrictEqual([['inner.txt', asciiBytes('inner bytes')]])
+	})
+
+	it.each(EMBEDDED_NAMES)('names an embedding attachment by %s', (_, streams, subject, name) => {
+		const bytes = buildMessageFile({
+			attachments: [
+				embedMessage(
+					{
+						streams:
+							subject === undefined ? [] : [[PROPERTY_TAGS.subject, encodeUnicodeValue(subject)]],
+					},
+					streams,
+				),
+			],
+		})
+
+		expect(
+			new MSG(bytes).chain.messages[0]?.attachments.map((attachment) => attachment.name),
+		).toEqual([name])
+	})
+
+	it('keeps a custom storage attachment as a standalone compound file and chains no message for it', () => {
+		const ole = asciiBytes('ole stream')
+		const bytes = buildMessageFile({
+			attachments: [
+				{
+					properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(6)]],
+					streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('drawing.bin')]],
+					object: { nodes: [{ name: 'Contents', bytes: ole }] },
+				},
+			],
+		})
+		const { messages } = new MSG(bytes).chain
+		const kept = requireValue(messages[0]?.attachments[0])
+		const view = new DataView(kept.bytes.buffer, kept.bytes.byteOffset, kept.bytes.byteLength)
+
+		expect(messages).toHaveLength(1)
+		expect(kept.name).toBe('drawing.bin')
+		expect(isMSGFile(view)).toBe(true)
+		expect(Buffer.from(kept.bytes).includes(Buffer.from(ole))).toBe(true)
+	})
+
+	it('keeps an attachment with no data stream, such as a web reference, with zero bytes', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				{
+					properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(7)]],
+					streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('shared.docx')]],
+				},
+			],
+		})
+
+		expect(new MSG(bytes).chain.messages[0]?.attachments).toStrictEqual([
+			{ name: 'shared.docx', mimeType: 'application/octet-stream', bytes: new Uint8Array(0) },
+		])
+	})
+})
+
+describe('MSG — hidden and identified attachments', () => {
+	it('keeps a hidden attachment and gives an attachment its content id without angle brackets', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				{
+					properties: [[PROPERTY_TAGS.hidden, encodeFixedValue(1)]],
+					streams: [
+						[PROPERTY_TAGS.fileName, encodeUnicodeValue('logo.png')],
+						[PROPERTY_TAGS.mimeType, encodeUnicodeValue('image/png')],
+						[PROPERTY_TAGS.contentId, encodeUnicodeValue('<logo@example.test>')],
+						[PROPERTY_TAGS.attachData, asciiBytes('png')],
+					],
+				},
+				{ streams: [[PROPERTY_TAGS.attachData, asciiBytes('plain')]] },
+			],
+		})
+		const message = requireValue(new MSG(bytes).chain.messages[0])
+
+		expect(message.attachments).toStrictEqual([
+			{
+				name: 'logo.png',
+				mimeType: 'image/png',
+				bytes: asciiBytes('png'),
+				id: 'logo@example.test',
+			},
+			{ name: 'unknown', mimeType: 'application/octet-stream', bytes: asciiBytes('plain') },
+		])
+	})
+})
+
+describe('MSG — codepage of PT_STRING8 values', () => {
+	const cyrillic = Uint8Array.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2])
+	const codepage1251 = buildMessageFile({
+		properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+		streams: [[PROPERTY_TAGS.subjectString8, cyrillic]],
+		recipients: [{ streams: [[PROPERTY_TAGS.displayNameString8, cyrillic]] }],
+		attachments: [
+			{
+				streams: [
+					[PROPERTY_TAGS.fileNameString8, cyrillic],
+					[PROPERTY_TAGS.attachData, asciiBytes('x')],
+				],
+			},
+			embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, cyrillic]] }),
+			embedMessage({
+				properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(20866)]],
+				streams: [[PROPERTY_TAGS.subjectString8, cyrillic]],
+			}),
+		],
+	})
+
+	it('decodes a subject, a recipient name, and an attachment name in the codepage messageCodepage names', () => {
+		const msg = new MSG(codepage1251)
+
+		expect(msg.fields?.subject).toBe('Привет')
+		expect(msg.fields?.recipients?.[0]?.name).toBe('Привет')
+		expect(msg.fields?.attachments?.[0]?.fileName).toBe('Привет')
+	})
+
+	it('decodes an embedded message in its own messageCodepage, else in the codepage of the message that embeds it', () => {
+		const subjects = new MSG(codepage1251).chain.messages.map((message) => message.subject)
+
+		expect(subjects).toEqual(['Привет', 'Привет', 'оПХБЕР'])
+	})
+
+	it('decodes in the encoding option ahead of messageCodepage', () => {
+		expect(new MSG(codepage1251, { encoding: 'windows-1252' }).fields?.subject).toBe('Ïðèâåò')
+	})
+
+	it('decodes in windows-1252 for a messageCodepage the host cannot decode', () => {
+		const bytes = buildMessageFile({
+			properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(50225)]],
+			streams: [[PROPERTY_TAGS.subjectString8, cyrillic]],
+		})
+
+		expect(new MSG(bytes).fields?.subject).toBe('Ïðèâåò')
+	})
+})
+
+describe('MSG — named properties', () => {
+	it('resolves a numeric named property whose long id is odd, such as appointmentStart (0x820D)', () => {
+		const bytes = buildMessageFile({
+			properties: [[0x80000040, encodeFileTimeValue(new Date('2026-12-01T10:00:00Z'))]],
+			nodes: [buildNameStorage([{ set: PSETID_APPOINTMENT, lid: 0x820d }])],
+		})
+		const start = new MSG(bytes).fields?.appointmentStart
+
+		expect(start === undefined ? undefined : new Date(start).toISOString()).toBe(
+			'2026-12-01T10:00:00.000Z',
+		)
+	})
+
+	it('keys no field by a string entry whose name offset reads as a mapped long id, such as appointmentLocation (0x8208)', () => {
+		const storage = buildNameStorage([
+			{ set: PSETID_APPOINTMENT, name: 'x'.repeat(0x8204 / 2) },
+			{ set: PSETID_APPOINTMENT, name: 'Location' },
+		])
+		const fields = new MSG(
+			buildMessageFile({ streams: [[0x8001001f, encodeUnicodeValue('Room 4')]], nodes: [storage] }),
+		).fields
+
+		expect(fields?.appointmentLocation).toBeUndefined()
+	})
+
+	it.each(
+		['attachments', '__proto__', 'constructor', 'subject'].flatMap(
+			(name) =>
+				[
+					['string entry', name, buildNameStorage([{ set: PSETID_APPOINTMENT, name }])],
+					[
+						'odd numeric long id beside',
+						name,
+						buildNameStorage([{ set: PSETID_APPOINTMENT, lid: 1 }], encodeNameString(name, 1)),
+					],
+				] as const,
+		),
+	)('keys no field by a %s naming %s in the string stream', (_, __, storage) => {
+		const bytes = buildMessageFile({
+			streams: [
+				[PROPERTY_TAGS.subject, encodeUnicodeValue('Named')],
+				[0x8000001f, encodeUnicodeValue('file value')],
+			],
+			nodes: [storage],
+		})
+		const result = attempt(() => new MSG(bytes))
+		const fields = result.success ? result.value.fields : undefined
+
+		expect(result.success || isMSGError(result.error)).toBe(true)
+		expect(fields?.subject).toBe('Named')
+		expect(fields?.attachments).toEqual([])
+		expect(Object.getPrototypeOf(fields)).toBe(Object.prototype)
+		expect(Object.values(fields ?? {})).not.toContain('file value')
+	})
 })
 
 describe('MSG — html of a msg input', () => {
