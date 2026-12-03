@@ -26,6 +26,7 @@ import {
 	RTF_COMPRESSED_MAGIC,
 	RTF_CRC_TABLE,
 	RTF_DICTIONARY,
+	RTF_MAX_BYTES,
 	RTF_MAX_DEPTH,
 	RTF_UNCOMPRESSED_MAGIC,
 	UTF16LE_DECODER,
@@ -222,13 +223,15 @@ export function resolveCharset(charset: number, codepage: number): number {
 
 /**
  * Decompresses a `PidTagRtfCompressed` body into its RTF bytes as MS-OXRTFCP reads it, answering
- * `undefined` for a body that is not well formed, and never throws.
+ * `undefined` for a body that is not well formed or whose `RAWSIZE` passes {@link RTF_MAX_BYTES},
+ * and never throws.
  *
  * @remarks
  * A `MELA` body passes the first `RAWSIZE` bytes of its content through as a copy. An `LZFu` body
  * decompresses through the 4096-byte dictionary {@link RTF_DICTIONARY} preloads. The answer is
  * `undefined` for a header shorter than 16 bytes, an unknown `COMPTYPE`, a `COMPSIZE` beyond the
- * input, a `RAWSIZE` above the most the content can expand to (the content length for `MELA`, and
+ * input, a `RAWSIZE` past {@link RTF_MAX_BYTES}, which is refused before any output is allocated,
+ * a `RAWSIZE` above the most the content can expand to (the content length for `MELA`, and
  * eight bytes per content byte for `LZFu`), an `LZFu` CRC mismatch, output past `RAWSIZE`, and
  * content that ends before the end reference or short of `RAWSIZE`.
  *
@@ -247,7 +250,7 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
 	const end = view.getUint32(0, true) + 4
 	const raw = view.getUint32(4, true)
 	const magic = view.getUint32(8, true)
-	if (end > bytes.length) return undefined
+	if (end > bytes.length || raw > RTF_MAX_BYTES) return undefined
 	if (magic === RTF_UNCOMPRESSED_MAGIC) {
 		return raw > end - 16 ? undefined : new Uint8Array(bytes.subarray(16, 16 + raw))
 	}
@@ -304,7 +307,8 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
 
 /**
  * Extracts the HTML an RTF document encapsulates as MS-OXRTFEX reads it, answering `undefined`
- * for RTF that encapsulates no HTML or is not well formed, and never throws.
+ * for RTF that encapsulates no HTML, is not well formed, or passes {@link RTF_MAX_BYTES} bytes,
+ * and never throws.
  *
  * @remarks
  * The document encapsulates HTML when `\fromhtml1` sits among the 10 tokens (a `{` or a control
@@ -315,8 +319,9 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
  * and a literal byte decode in the `\ansicpg` codepage inside a `\htmltag` group and in the current
  * font's `\fcharset` codepage outside one, a `\uN` inserts its UTF-16 code unit and skips the
  * `\ucN` fallback characters after it, and `\{`, `\}`, and `\\` read as literal characters. The
- * answer is `undefined` for an unbalanced group, group nesting past {@link RTF_MAX_DEPTH}, and a
- * `\'` that two hex digits do not follow.
+ * answer is `undefined` for RTF longer than {@link RTF_MAX_BYTES} bytes, which is refused before
+ * it is decoded, an unbalanced group, group nesting past {@link RTF_MAX_DEPTH}, and a `\'` that
+ * two hex digits do not follow.
  *
  * @param rtf - The RTF bytes, such as `decompressRTF` returns
  * @returns The encapsulated HTML, or `undefined`
@@ -328,13 +333,13 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
  * ```
  */
 export function extractRTFHTML(rtf: Uint8Array): string | undefined {
+	if (rtf.length > RTF_MAX_BYTES) return undefined
 	// Each byte reads as one character, so a control word's name is a slice of this text.
 	const source = decodeText(rtf, 'windows-1252') ?? ''
 	// The emitted bytes never outnumber the input bytes, and each run decodes in one codepage.
 	const buffer = new Uint8Array(rtf.length)
 	const runs: Array<{ readonly start: number; readonly codepage: number }> = []
 	const frames: Array<{
-		readonly parent: number | undefined
 		readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
 		readonly hidden: boolean
 		readonly font: number | undefined
@@ -350,8 +355,6 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 	let tokens = 0
 	let html = false
 	let ansi = 1252
-	let depth = 0
-	let frame: number | undefined = undefined
 	let destination: (typeof frames)[number]['destination'] = 'body'
 	let hidden = false
 	let font: number | undefined = undefined
@@ -482,27 +485,23 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 		}
 		if (!literal && byte === 0x7b) {
 			tokens++
-			if ((!html && tokens >= 12) || depth === RTF_MAX_DEPTH) return undefined
-			frame = frames.push({ parent: frame, destination, hidden, font, uc }) - 1
-			depth++
+			if ((!html && tokens >= 12) || frames.length === RTF_MAX_DEPTH) return undefined
+			frames.push({ destination, hidden, font, uc })
 			skip = 0
 			continue
 		}
 		if (!literal && byte === 0x7d) {
-			const saved: (typeof frames)[number] | undefined =
-				frame === undefined ? undefined : frames[frame]
+			const saved = frames.pop()
 			if (saved === undefined) return undefined
 			if (destination === 'fonts' && saved.destination !== 'fonts') {
 				codepages = new Map(fonts.map((entry) => [entry.font, entry.codepage]))
 			}
-			frame = saved.parent
 			destination = saved.destination
 			hidden = saved.hidden
 			font = saved.font
 			uc = saved.uc
-			depth--
 			skip = 0
-			lexer = depth === 0 ? 'end' : 'text'
+			lexer = frames.length === 0 ? 'end' : 'text'
 			continue
 		}
 		if (!literal && newline) continue

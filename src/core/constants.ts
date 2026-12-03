@@ -498,6 +498,17 @@ export const RTF_UNCOMPRESSED_MAGIC = 0x414c454d
  */
 export const RTF_MAX_DEPTH = 1024
 
+/**
+ * Caps the RTF byte length `extractRTFHTML` reads and `decompressRTF` writes (67108864).
+ *
+ * @remarks
+ * An RTF body past this length reads as malformed, and both functions answer `undefined` for it.
+ * The cap sits under the longest string a JavaScript host builds, and the decimal digits of
+ * 16777216 distinct font numbers alone pass it, so a font table stays under the entries a host
+ * `Map` holds.
+ */
+export const RTF_MAX_BYTES = 67_108_864
+
 // === MSGBurner
 
 /**

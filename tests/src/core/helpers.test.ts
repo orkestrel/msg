@@ -14,6 +14,7 @@ import {
 	RTF_COMPRESSED_MAGIC,
 	RTF_CRC_TABLE,
 	RTF_DICTIONARY,
+	RTF_MAX_BYTES,
 	RTF_MAX_DEPTH,
 	RTF_UNCOMPRESSED_MAGIC,
 	resolveCodepage,
@@ -904,6 +905,36 @@ describe('decompressRTF', () => {
 		expect(output).toBeUndefined()
 	})
 
+	it('passes MELA content of RTF_MAX_BYTES through', () => {
+		const body = frameCompressedRTF(
+			new Uint8Array(RTF_MAX_BYTES),
+			RTF_MAX_BYTES,
+			RTF_UNCOMPRESSED_MAGIC,
+		)
+		expect(decompressRTF(body)?.length).toBe(RTF_MAX_BYTES)
+	})
+
+	it('returns undefined for a MELA RAWSIZE one byte past RTF_MAX_BYTES', () => {
+		const body = frameCompressedRTF(
+			new Uint8Array(RTF_MAX_BYTES + 1),
+			RTF_MAX_BYTES + 1,
+			RTF_UNCOMPRESSED_MAGIC,
+		)
+		expect(decompressRTF(body)?.length).toBeUndefined()
+	})
+
+	it('allocates no output for an LZFu RAWSIZE past RTF_MAX_BYTES within the expansion bound', () => {
+		const body = frameCompressedRTF(
+			new Uint8Array(Math.ceil((RTF_MAX_BYTES + 1) / 8)),
+			RTF_MAX_BYTES + 1,
+		)
+		const before = process.memoryUsage().arrayBuffers
+		const output = decompressRTF(body)
+		// A preallocated output at this RAWSIZE adds 64 MiB of array buffers until collected.
+		expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(0x100000)
+		expect(output).toBeUndefined()
+	})
+
 	it('publishes the dictionary, the CRC table, and the COMPTYPE magic numbers', () => {
 		expect(RTF_DICTIONARY.length).toBe(207)
 		expect(RTF_DICTIONARY.startsWith('{\\rtf1\\ansi\\mac\\deff0\\deftab720')).toBe(true)
@@ -984,6 +1015,20 @@ describe('extractRTFHTML', () => {
 		).toBeUndefined()
 	})
 
+	it('returns the HTML of a document padded with line feeds to RTF_MAX_BYTES', () => {
+		const head = '{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}'
+		const rtf = requireValue(encodeUTF8(`${head}${'\n'.repeat(RTF_MAX_BYTES - head.length - 1)}}`))
+		expect(rtf.length).toBe(RTF_MAX_BYTES)
+		expect(extractRTFHTML(rtf)).toBe('<p>')
+	})
+
+	it('returns undefined for the same document one byte past RTF_MAX_BYTES', () => {
+		const head = '{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}'
+		const rtf = requireValue(encodeUTF8(`${head}${'\n'.repeat(RTF_MAX_BYTES - head.length)}}`))
+		expect(rtf.length).toBe(RTF_MAX_BYTES + 1)
+		expect(extractRTFHTML(rtf)).toBeUndefined()
+	})
+
 	it('reads each fcharset font table entry and only the first font table', () => {
 		const rtf =
 			'{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 {\\fonttbl{\\f0\\fcharset204 A;}{\\f1 B;}}' +
@@ -1019,6 +1064,11 @@ describe('extractRTFHTML', () => {
 	it('scopes htmlrtf suppression to its group', () => {
 		const rtf = '{\\rtf1\\fromhtml1 a{\\htmlrtf b}c\\htmlrtf1 d{\\htmlrtf0 e}f\\htmlrtf0 g}'
 		expect(extractRTFHTML(asciiBytes(rtf))).toBe('aceg')
+	})
+
+	it('restores at each closing brace the state of the group it closes, two levels deep', () => {
+		const rtf = '{\\rtf1\\fromhtml1 a{\\htmlrtf1 {\\htmlrtf0 b}c{}d}e{\\uc2 {\\uc0 }\\u8364 xyf}g}'
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('abe€fg')
 	})
 
 	it('skips the header destinations and every unknown ignorable destination', () => {
