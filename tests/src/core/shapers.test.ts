@@ -23,7 +23,14 @@ import {
 	parseMIMEPart,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { asciiBytes, buildEml, readPayload, readByte } from '../../setup.js'
+import {
+	asciiBytes,
+	buildEml,
+	CHILDLESS_CONTAINERS,
+	NESTED_CONTAINERS,
+	readPayload,
+	readByte,
+} from '../../setup.js'
 import { buildCompressedRTF } from '../../setupServer.js'
 
 // A forwarded message: its subject is an RFC 2047 encoded word, and it carries its own attachment.
@@ -122,7 +129,6 @@ const UNNAMED_LEAVES: readonly string[] = [
 	'application/octet-stream',
 	'message/partial; id="a"; number=1',
 	'message/external-body; access-type=URL',
-	'multipart/mixed',
 	'text/rfc822-headers',
 ]
 // Each row reads [title, part header carrying a literal encoded word in an RFC 2231 value].
@@ -877,6 +883,27 @@ describe('extractMessage', () => {
 				bytes: asciiBytes('DATA'),
 			},
 		])
+	})
+
+	it.each(CHILDLESS_CONTAINERS)(
+		'reads a childless multipart container with %s',
+		(_title, headers, body, text, attachments) => {
+			const message = extractMessage(parseMIMEPart(buildEml(headers, body)))
+			expect(message.text).toBe(text)
+			expect(message.html).toBe('')
+			expect(message.attachments.map((entry) => entry.bytes)).toStrictEqual(
+				attachments.map(asciiBytes),
+			)
+			expect(message.attachments.map((entry) => entry.mimeType)).toStrictEqual(
+				attachments.map(() => 'multipart/mixed'),
+			)
+		},
+	)
+
+	it.each(NESTED_CONTAINERS)('reads %s', (_title, headers, body, text) => {
+		const message = extractMessage(parseMIMEPart(buildEml(headers, body)))
+		expect(message.text).toBe(text)
+		expect(message.attachments).toEqual([])
 	})
 
 	it('reads an inline text part with a Content-ID as body text', () => {

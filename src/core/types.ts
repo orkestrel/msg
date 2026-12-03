@@ -346,6 +346,20 @@ export interface MIMEPart {
 }
 
 /**
+ * Represents one RFC 2046 § 5.1.1 delimiter line that `scanDelimiters` finds in a multipart body.
+ *
+ * @remarks
+ * - `start` — offset of the line end before the delimiter, which belongs to the delimiter, or 0 for a delimiter at the body start
+ * - `end` — offset after the delimiter line's own line end, or the body's length
+ * - `final` — true for the close delimiter (`--boundary--`); false otherwise
+ */
+export interface MIMEDelimiter {
+	readonly start: number
+	readonly end: number
+	readonly final: boolean
+}
+
+/**
  * Represents an attachment extracted from an email message.
  *
  * @remarks

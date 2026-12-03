@@ -35,6 +35,7 @@ import {
 	computeSectors,
 	compareCFBName,
 	detectFormat,
+	scanDelimiters,
 	scanSeparators,
 	removeComments,
 	unquoteText,
@@ -50,7 +51,7 @@ import {
 	isMSGError,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { asciiBytes } from '../../setup.js'
+import { asciiBytes, DELIMITER_SCANS } from '../../setup.js'
 import { buildCompressedRTF, frameCompressedRTF, readFixture } from '../../setupServer.js'
 
 // helpers.ts is the root-level exported utility surface for @src/core — the pure
@@ -1221,6 +1222,14 @@ describe('scanSeparators', () => {
 			expect(scanSeparators(text, separators)).toEqual(expected)
 		},
 	)
+})
+
+describe('scanDelimiters', () => {
+	it.each(DELIMITER_SCANS)('scans %s', (_title, body, boundary, expected) => {
+		expect(scanDelimiters(asciiBytes(body), boundary)).toStrictEqual(
+			expected.map(([start, end, final]) => ({ start, end, final })),
+		)
+	})
 })
 
 describe('removeComments', () => {

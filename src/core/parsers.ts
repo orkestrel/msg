@@ -10,6 +10,7 @@ import {
 	decodeText,
 	extractMIMEHeaders,
 	inferCharset,
+	scanDelimiters,
 } from './helpers.js'
 
 // === Content-ID Parsers
@@ -116,34 +117,9 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 	const boundary = contentType?.params.get('boundary') ?? ''
 	if (!primaryType.startsWith('multipart/') || boundary === '') return { headers, body, parts: [] }
 
-	const delimiter = new TextEncoder().encode(`--${boundary}`)
-	const delimiters: Array<{
-		readonly start: number
-		readonly end: number
-		readonly close: boolean
-	}> = []
-	for (let line = 0; line < body.length; line = body.indexOf(0x0a, line) + 1 || body.length) {
-		if (!delimiter.every((value, offset) => body[line + offset] === value)) continue
-		const close =
-			body[line + delimiter.length] === 0x2d && body[line + delimiter.length + 1] === 0x2d
-		const after = line + delimiter.length + (close ? 2 : 0)
-		const run = body.subarray(after).findIndex((code) => code !== 0x20 && code !== 0x09)
-		const end = run === -1 ? body.length : after + run
-		const lineEnd =
-			end === body.length
-				? 0
-				: body[end] === 0x0a
-					? 1
-					: body[end] === 0x0d && body[end + 1] === 0x0a
-						? 2
-						: -1
-		if (lineEnd === -1) continue
-		const start = line === 0 ? 0 : body[line - 2] === 0x0d ? line - 2 : line - 1
-		delimiters.push({ start, end: end + lineEnd, close })
-		if (close) break
-	}
+	const delimiters = scanDelimiters(body, boundary)
 	const parts = delimiters.flatMap((entry, index) => {
-		if (entry.close) return []
+		if (entry.final) return []
 		const content = body.subarray(entry.end, delimiters[index + 1]?.start ?? body.length)
 		return content.length === 0 ? [] : [parseMIMEPart(content, depth + 1)]
 	})

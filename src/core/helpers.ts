@@ -1,5 +1,5 @@
 import type { HTMLDocument } from '@orkestrel/html'
-import type { EmailFormat, EmailMessage, MIMEHeader } from './types.js'
+import type { EmailFormat, EmailMessage, MIMEDelimiter, MIMEHeader } from './types.js'
 import { isUTF8 } from '@orkestrel/codec'
 import { attempt, isSafeInteger } from '@orkestrel/contract'
 import {
@@ -785,6 +785,53 @@ export function detectFormat(
 	}
 
 	return undefined
+}
+
+/**
+ * Scans a multipart body for its RFC 2046 § 5.1.1 delimiter lines, in document order, stopping
+ * after the close delimiter.
+ *
+ * @remarks
+ * A delimiter line starts with `--` and the boundary, optionally followed by `--` for the close
+ * delimiter, then transport padding and a line end, CRLF or bare LF, or the body's end. A line that
+ * extends the boundary is no delimiter, and an empty `boundary` finds none. The scan reads each line
+ * once.
+ *
+ * @param body - The multipart body bytes, after the container's header block
+ * @param boundary - The container's `boundary` parameter
+ * @returns The delimiter records in ascending order, each ending where the next content begins
+ *
+ * @example
+ * ```ts
+ * scanDelimiters(new TextEncoder().encode('--b1\r\nA\r\n--b1--'), 'b1')
+ * // [{ start: 0, end: 6, final: false }, { start: 7, end: 15, final: true }]
+ * ```
+ */
+export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIMEDelimiter[] {
+	const delimiters: MIMEDelimiter[] = []
+	if (boundary === '') return delimiters
+	const delimiter = new TextEncoder().encode(`--${boundary}`)
+	for (let line = 0; line < body.length; line = body.indexOf(0x0a, line) + 1 || body.length) {
+		if (!delimiter.every((value, offset) => body[line + offset] === value)) continue
+		const final =
+			body[line + delimiter.length] === 0x2d && body[line + delimiter.length + 1] === 0x2d
+		const after = line + delimiter.length + (final ? 2 : 0)
+		const run = body.subarray(after).findIndex((code) => code !== 0x20 && code !== 0x09)
+		const end = run === -1 ? body.length : after + run
+		const lineEnd =
+			end === body.length
+				? 0
+				: body[end] === 0x0a
+					? 1
+					: body[end] === 0x0d && body[end + 1] === 0x0a
+						? 2
+						: -1
+		if (lineEnd === -1) continue
+		const start = line === 0 ? 0 : body[line - 2] === 0x0d ? line - 2 : line - 1
+		delimiters.push({ start, end: end + lineEnd, final })
+		if (final) break
+	}
+	return delimiters
 }
 
 /**

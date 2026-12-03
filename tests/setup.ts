@@ -69,6 +69,161 @@ export function buildNestedMultipart(depth: number): Uint8Array {
 	return buildEml([['Content-Type', contentType]], [...prefixes, 'leaf', ...suffixes].join(''))
 }
 
+// Each row reads [title, multipart body, boundary, delimiter records as [start, end, final]],
+// written from the RFC 2046 § 5.1.1 grammar.
+export const DELIMITER_SCANS: ReadonlyArray<
+	readonly [string, string, string, ReadonlyArray<readonly [number, number, boolean]>]
+> = [
+	['a body with no delimiter line', 'Hello, no delimiter.', 'b1', []],
+	['an empty body', '', 'b1', []],
+	['an empty boundary', '--\r\n--b1\r\n', '', []],
+	['a close delimiter alone', '--b1--', 'b1', [[0, 6, true]]],
+	[
+		'an open delimiter then a close delimiter',
+		'--b1\r\n--b1--\r\n',
+		'b1',
+		[
+			[0, 6, false],
+			[4, 14, true],
+		],
+	],
+	[
+		'a preamble before the first delimiter',
+		'pre\r\n--b1\r\nA\r\n--b1--',
+		'b1',
+		[
+			[3, 11, false],
+			[12, 20, true],
+		],
+	],
+	['a line that extends the boundary', '--b1x\r\n--b1\r\n', 'b1', [[5, 13, false]]],
+	['a boundary that does not start a line', 'A --b1\r\n', 'b1', []],
+	[
+		'transport padding after each delimiter',
+		'--b1 \t\r\nA\r\n--b1-- \t\r\n',
+		'b1',
+		[
+			[0, 8, false],
+			[9, 21, true],
+		],
+	],
+	[
+		'bare LF line ends',
+		'--b1\nA\n--b1--\n',
+		'b1',
+		[
+			[0, 5, false],
+			[6, 14, true],
+		],
+	],
+	['an open delimiter at the body end', '--b1', 'b1', [[0, 4, false]]],
+	['nothing after the close delimiter', '--b1--\r\n--b1\r\n', 'b1', [[0, 8, true]]],
+]
+
+// Each row reads [title, container headers, container body, expected text, expected attachment
+// bodies]; `\xe9` and `\xc3\xa9` write the bytes of a non-UTF-8 and a UTF-8 `é`.
+export const CHILDLESS_CONTAINERS: ReadonlyArray<
+	readonly [string, ReadonlyArray<readonly [string, string]>, string, string, readonly string[]]
+> = [
+	[
+		'a body with no delimiter line as text',
+		[['Content-Type', 'multipart/alternative; boundary="b1"']],
+		'Hello, the body has no delimiter.',
+		'Hello, the body has no delimiter.',
+		[],
+	],
+	[
+		'a type with no boundary as text',
+		[['Content-Type', 'multipart/mixed']],
+		'Hello, no boundary parameter.',
+		'Hello, no boundary parameter.',
+		[],
+	],
+	['an empty body as no text', [['Content-Type', 'multipart/mixed; boundary="b1"']], '', '', []],
+	[
+		'delimiters that enclose nothing as no content',
+		[['Content-Type', 'multipart/mixed; boundary="b1"']],
+		'--b1\r\n--b1--\r\n',
+		'',
+		[],
+	],
+	[
+		'a close delimiter alone as no content',
+		[['Content-Type', 'multipart/mixed; boundary="b1"']],
+		'--b1--\r\n',
+		'',
+		[],
+	],
+	[
+		'a body that opens with a header-shaped line unchanged',
+		[['Content-Type', 'multipart/mixed']],
+		'Subject: not a header\r\nrest',
+		'Subject: not a header\r\nrest',
+		[],
+	],
+	[
+		'a body that is not strict UTF-8 in windows-1252',
+		[['Content-Type', 'multipart/mixed']],
+		'Caf\xe9',
+		'Café',
+		[],
+	],
+	[
+		'a strict UTF-8 body in UTF-8',
+		[['Content-Type', 'multipart/mixed']],
+		'Caf\xc3\xa9',
+		'Café',
+		[],
+	],
+	[
+		'a body in its charset parameter',
+		[['Content-Type', 'multipart/mixed; charset=iso-8859-2']],
+		'\xb1',
+		'ą',
+		[],
+	],
+	[
+		'a body under its transfer encoding',
+		[
+			['Content-Type', 'multipart/mixed'],
+			['Content-Transfer-Encoding', 'base64'],
+		],
+		'Q2Fmw6k=',
+		'Café',
+		[],
+	],
+	[
+		'an attached container as one attachment with its exact bytes',
+		[
+			['Content-Type', 'multipart/mixed; boundary="b1"'],
+			['Content-Disposition', 'attachment'],
+		],
+		'Hello, the body has no delimiter.',
+		'',
+		['Hello, the body has no delimiter.'],
+	],
+]
+
+// Each row reads [title, root headers, root body, expected text].
+export const NESTED_CONTAINERS: ReadonlyArray<
+	readonly [string, ReadonlyArray<readonly [string, string]>, string, string]
+> = [
+	[
+		'an inner undelimited container inside a delimited one',
+		[['Content-Type', 'multipart/mixed; boundary="o"']],
+		'--o\r\nContent-Type: text/plain\r\n\r\nouter\r\n' +
+			'--o\r\nContent-Type: multipart/alternative; boundary="i"\r\n\r\ninner words\r\n--o--',
+		'outerinner words',
+	],
+	[
+		'an inner container with no boundary inside a delimited one',
+		[['Content-Type', 'multipart/mixed; boundary="U"']],
+		'--U\r\nContent-Type: text/plain\r\n\r\nbody\r\n' +
+			'--U\r\nContent-Type: multipart/mixed\r\n\r\nDATA\r\n--U--',
+		'bodyDATA',
+	],
+]
+
 /** Provides an attachment-shaped class instance for guard rejection. */
 export class MatchingAttachment {
 	name = 'file.txt'

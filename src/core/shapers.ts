@@ -40,6 +40,7 @@ import {
 	formatEmailAddress,
 	removeComments,
 	resolveCodepage,
+	scanDelimiters,
 } from './helpers.js'
 
 /**
@@ -477,14 +478,19 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  *
  * @remarks
  * The walk reads the parts in document order. A multipart part with children contributes its
- * children. A `text/plain` or `text/html` part, or a part with no type, whose disposition is not
- * `attachment` is body text, decoded in its `charset`; the texts of one type join in order. Every
- * other part is one attachment carrying its transfer-decoded bytes, its lowercase type, and `id`
- * when it carries a `Content-ID`, without its comments, angle brackets, and surrounding
- * whitespace. A part {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never
- * descends into it, because its parts belong to the enclosed message. An attachment's name is the
- * `filename` parameter, else the `name` parameter, else, for an enclosed message with a subject,
- * that decoded subject with `.eml` appended, else {@link FALLBACK_ATTACHMENT_NAME}.
+ * children. A `multipart/*` part with no child whose disposition is not `attachment` reads as
+ * `text/plain` body text in its `charset` when it names no `boundary` (RFC 2045 § 5.2 recommends
+ * the `text/plain` default for an invalid `Content-Type`) or when its body holds no delimiter line
+ * for its `boundary` (a recovery of this package, which no RFC rule defines), and contributes
+ * nothing when its delimiter lines enclose no content. A `text/plain` or `text/html` part, or a
+ * part with no type, whose disposition is not `attachment` is body text, decoded in its `charset`;
+ * the texts of one type join in order. Every other part is one attachment carrying its
+ * transfer-decoded bytes, its lowercase type, and `id` when it carries a `Content-ID`, without its
+ * comments, angle brackets, and surrounding whitespace. A part {@link MIME_ENCLOSED_TYPES} lists is
+ * such an attachment, and the walk never descends into it, because its parts belong to the
+ * enclosed message. An attachment's name is the `filename` parameter, else the `name` parameter,
+ * else, for an enclosed message with a subject, that decoded subject with `.eml` appended, else
+ * {@link FALLBACK_ATTACHMENT_NAME}.
  *
  * @param part - Root MIMEPart from parseMIMEPart
  * @returns Structured EmailMessage
@@ -517,11 +523,19 @@ export function extractMessage(part: MIMEPart): EmailMessage {
 		const mimeType = declared === '' ? 'text/plain' : declared
 		const encoding = leaf.headers.get('content-transfer-encoding')?.value ?? '7bit'
 		const attached = (disposition?.value ?? '').toLowerCase() === 'attachment'
-		if (!attached && (mimeType === 'text/plain' || mimeType === 'text/html')) {
+		const container = mimeType.startsWith('multipart/')
+		// A childless container whose body holds a delimiter line encloses no content.
+		if (
+			container &&
+			scanDelimiters(leaf.body, contentType?.params.get('boundary') ?? '').length > 0
+		) {
+			return { text: '', html: '', attachments: [] }
+		}
+		if (!attached && (container || mimeType === 'text/plain' || mimeType === 'text/html')) {
 			const text = decodeMIMEText(leaf.body, encoding, contentType?.params.get('charset'))
-			return mimeType === 'text/plain'
-				? { text, html: '', attachments: [] }
-				: { text: '', html: text, attachments: [] }
+			return mimeType === 'text/html'
+				? { text: '', html: text, attachments: [] }
+				: { text, html: '', attachments: [] }
 		}
 		// Only an enclosed part reaches this line with a child: the enclosed message's root.
 		const subject = decodeMIMEWords(leaf.parts[0]?.headers.get('subject')?.value ?? '')
