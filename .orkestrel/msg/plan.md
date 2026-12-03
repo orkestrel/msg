@@ -83,6 +83,21 @@ The row set is fixed at the design reconciliation (2026-12-03, lanes `design-sub
 
 U2 and U5 run in parallel in separate worktrees after U1 merges, then U3 and U4 after U2 and U5 merge, because U4 reads `resolveCodepage` from U5 and U3 extends U2's `extractMessage`; each writer owns the declarations its row names in a shared file. Every unit proves each defect red on d4b691f and green on its result, runs format, lint, typecheck, and its project's tests on the touched scope, and probes each load-bearing line with `mutate.ts`.
 
+### HTML layer
+
+The user asked on 2026-12-03 for msg to work with `@orkestrel/html` the way `@orkestrel/markdown` does: html owns the HTML AST, its parser, its sanitize floor, and its renderers, and msg owns the projections that are mail knowledge. A second design round, on `tmp/units/html-design-brief.md`, rules these rows; its units run after U1 to U5 merge.
+
+| Row | Capability | Ruling | Unit | Evidence |
+| --- | ---------- | ------ | ---- | -------- |
+| H1 | `@orkestrel/html` `^0.0.20` as a runtime dependency, msg staying at layer L2 | open | | catalog |
+| H2 | A sanitized HTML projection of a message body, composed from html's parser, sanitizer, and serializer, as `renderMarkdownHTML` composes them | open | | `guides/markdown.md` § Sanitization policy |
+| H3 | `cid:` references resolved to the attachment whose `id` matches, through a caller's resolver or a defined default, under html's URL floor | open | | `guides/html.md` § The sanitize floor |
+| H4 | A text projection of a body when the message carries no `text/plain` part, through html's `renderText` | open | | `guides/html.md` § Text is the lossy projection |
+| H5 | A content projection through `distill`, for a reader, a preview, or a language model | open | | `guides/html.md` § The distill pass |
+| H6 | The attachments an HTML body references by `cid:`, told apart from the ones it does not | open | | deferral "An `inline` member" |
+| H7 | A `text/plain`-only message projected to HTML, escaped through html's renderer | open | | |
+| H8 | A markdown projection through `@orkestrel/markdown` `htmlToMarkdown`, in msg or by the consumer's own composition | open | | `guides/markdown.md` § `htmlToMarkdown` projection |
+
 ## Performance bar
 
 The bar reads the cost probe's 4000000-byte input (5874266 `.eml` bytes) in an interleaved comparison with identical-side calibration (`orkestrel-harden` § Scripts, `interleave.ts`).
@@ -121,7 +136,7 @@ Every other finding enters § Deferrals.
 | A multipart part without a `boundary` parameter stays one leaf | a real file that carries one |
 | The mbox `From ` line | an mbox consumer |
 | A browser test project for `core` | the package adds one |
-| Codec `decodeBase64` reads 12 MB/s (327.5 ms for 4 MB) and walks with `Array.from(...).keys()` | the user rules a codec visit |
+| `decodeMIMEBase64` reuses codec `decodeBase64` after its normalization instead of the host `atob` | codec 0.0.15 publishes and an interleaved reading favors it; the user ruled the codec visit on 2026-12-03 (`/home/user/codec/.orkestrel/codec/plan.md`) |
 
 ## Open decisions
 
@@ -132,6 +147,8 @@ None recorded.
 - d4b691f adopts scaffold 0.0.154 and test 0.0.54; the release chain passes in a fresh clone of d4b691f.
 - 57ae8b1 opens the campaign. The design round ran 2026-12-03 and is reconciled in § Claims.
 - Census baseline on d4b691f: `discovery.js --cases` reads 18 duplicate and 25 orphan rows over `tests/`.
+- Accepted: U0 (50c4d5c), U6 (faf70ef), U1 (0774a6f). U1 reads the synthetic `.eml` parse 1470.66 ms against 71.44 ms, the synthetic `.msg` 43.28 ms against 17.36 ms, and the four fixtures 2.913 ms against 2.444 ms, interleaved against d4b691f (fixtures identical-side spread 5.11%).
+- U2 and U5 run in worktrees based on 0774a6f. The § HTML layer design round runs on `tmp/units/html-design-brief.md`.
 
 ## Sequence
 
