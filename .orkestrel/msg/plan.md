@@ -157,7 +157,7 @@ Every other finding enters § Deferrals.
 | The mbox `From ` line | an mbox consumer |
 | A browser test project for `core` | the package adds one |
 | An `attachMethod` member on `MSGFieldData`; the TSDoc states that `PidTagAttachMethod` sets `embedded` and has no member | a consumer needs the method beyond `embedded` |
-| `decodeMIMEBase64` reuses codec `decodeBase64` after its normalization instead of the host `atob` | codec 0.0.15 publishes and an interleaved reading favors it; the user ruled the codec visit on 2026-12-03 (`/home/user/codec/.orkestrel/codec/plan.md`) |
+| `decodeMIMEBase64` reuses codec `decodeBase64` after its normalization instead of the host `atob`; on 73c708d with codec 0.0.15 both answer the same bytes for a 4105262-byte wrapped body and read 35.71 ms through `atob` against 49.27 ms through codec, interleaved over 9 rounds (`tmp/probes/b64.ts`, `tmp/lane/mb64.journal`) | a codec release that reads faster than `atob` on the same probe |
 
 ## Open decisions
 
@@ -189,7 +189,9 @@ None recorded.
   - Gates on bf0e8e7 in the clean clone `tmp/mg`, on the html candidate: `format:check`, `lint:check`, `check`, `build`, `test:src` (615), `test:setup` (64), `test:tree` (5), `test:guides`, `test:policy` (188, 1 skipped), and `test:config` (667, 16 skipped) exit 0 (`tmp/lane/mg9.journal`). `test:distribution` waits for the html 0.0.21 publish.
 - Accepted: U7, read by the Orchestrator on bf0e8e7 in `tmp/mg` (`tmp/probes/u7.ts`, `tmp/lane/mu7.journal`). Each path grows within its bar of linear from N to 4N, the bar 4 × (1 + the identical-side spread): `.eml` parse 3.360 (bar 4.154), `.msg` parse 2.204 (bar 4.107), and `.msg` burn 3.905 (bar 4.346) at N = 1000000 over 9 interleaved fresh processes; `renderMessageHTML` 4.289 (bar 5.458) at 200 rows over 15 rounds, where the quadratic control reads 24.107.
 - Accepted: U8 (2bed441, from worktree commit 9baf3c6 on e1d2c8f; report in the session, journals `tmp/lane/mu8-wt/`). The guide, the README, and the TSDoc of `constants.ts`, `shapers.ts`, and `types.ts` state what e1d2c8f does: the 13 carried sentences and 11 more the sweep found; the guide adds § Sanitization policy with the H5 and H8 compositions, and `tests/guides.test.ts` runs its four fences; `engines.node` reads `>=22.18.0`. The `src/` diff holds comment lines alone. Gates in the worktree: `format:check`, `lint:check`, `check`, `test:guides` (34), `test:src` (615), `test:tree` (5), and `test:policy` (188, 1 skipped) exit 0.
-  - Rulings on its unknowns: `attachMethod` stays prose and enters § Deferrals; `tests/guides.test.ts` imports `@orkestrel/markdown` for the H8 fence, so U9-0 declares it in `devDependencies`; the fence values were read on the html candidate, so `test:guides` reruns after U9-0.
+  - Rulings on its unknowns, applied in U9-0: `attachMethod` stays prose and enters § Deferrals; `tests/guides.test.ts` imports `@orkestrel/markdown` for the H8 fence, so U9-0 declares it in `devDependencies`; the fence values were read on the html candidate, so `test:guides` reruns after U9-0.
+- Accepted: U9-0 (73c708d), after html 0.0.21 published (shasum `e0ea5f4a…`, equal to its release pack). `package.json` pins `@orkestrel/codec` `^0.0.15` and `@orkestrel/html` `^0.0.21` and declares `@orkestrel/markdown` `^0.0.26` in `devDependencies`; the lockfile records each. On a045637 with the html release pack, `format:check`, `lint:check`, `check`, `build`, and `npm test` exit 0, `test:guides` included (`tmp/lane/mg10.journal`). The release chain passes in a fresh clone of 73c708d, 8 of 8 steps, `test:distribution` (13) included (`tmp/units/steps-u90/`).
+- The falsify round dispatched on a045637 in `tmp/mg`, two `reviewer` lanes on Claude Opus 5.5: lane A over `.eml` and the HTML layer (`tmp/units/falsify-eml-brief.md`), lane B over `.msg`, test placement, and the documentation (`tmp/units/falsify-msg-brief.md`).
 
 ## Sequence
 
@@ -200,4 +202,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Next action: the publish install (U9-0) with `@orkestrel/markdown` declared, `test:guides` and the gates on it, the falsify round, then the release chain.
+Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Next action: rule the falsify round, run its fix round, then the version bump and the release chain on the release commit.
