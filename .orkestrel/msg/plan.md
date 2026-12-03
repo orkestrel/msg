@@ -182,6 +182,7 @@ None recorded.
   - U8 carries the sentences U4 makes false: `types.ts` lines 77–78 (`MSGNameIdEntry` `named` and `name`), 144 (`embedded`), 148 (`folder`), 423 (the `MSGOptions.encoding` default), and 452–453 (`MSGInterface.attachment`); `MSGFieldData` and its `guides/msg.md` row, which lack `attachMethod`; `constants.ts` lines 546–547 (`FALLBACK_CHARSET`) and 552–555 (`FALLBACK_ATTACHMENT_NAME`) with `guides/msg.md:138`; and `guides/msg.md` lines 53 (`Object.assign`) and 381 (`attachment(index)`).
   - The falsify round examines the `html` of the message `msgInMsg.msg` embeds, which reads as text rather than markup.
 - The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U4 and the html 0.0.21 release, and U7 reads the build after U9.
+- Ruling on order, 2026-12-03, at the user's direction to remove idle time: U9 starts before html publishes, on the html 0.0.21 candidate packed from html 97d391a (`/home/user/html/tmp/packs/orkestrel-html-0.0.21.tgz`) and installed with `npm install --no-save`, which nests html 0.0.20 under `@orkestrel/markdown` and `@orkestrel/template` and leaves `package.json` and the lockfile unchanged. U9 writes the `dependencies` entry; U9-0 shrinks to the publish install that writes the lockfile, followed by the gates. U8 follows U9 without waiting on the publish, and the candidate is repacked and reinstalled when html U8 merges. U9 dispatched from `tmp/units/u9-html-brief.md` in a worktree on fbd192a.
 
 ## Sequence
 
@@ -192,4 +193,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, and U5 are accepted (§ State). Next action: U9-0, after html 0.0.21 publishes; U9, U7 on the build after U9, and U8 follow in that order.
+Step 1 is done. U0, U6, U1, U2, U3, U4, and U5 are accepted (§ State). Next action: integrate U9 on the html candidate, then U7 and U8; the publish install (U9-0) and the gates follow html 0.0.21 and codec 0.0.15.
