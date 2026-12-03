@@ -165,7 +165,8 @@ None recorded.
 - 57ae8b1 opens the campaign. The design round ran 2026-12-03 and is reconciled in § Claims.
 - Census baseline on d4b691f: `discovery.js --cases` reads 18 duplicate and 25 orphan rows over `tests/`.
 - Accepted: U0 (50c4d5c), U6 (faf70ef), U1 (0774a6f). U1 reads the synthetic `.eml` parse 1470.66 ms against 71.44 ms, the synthetic `.msg` 43.28 ms against 17.36 ms, and the four fixtures 2.913 ms against 2.444 ms, interleaved against d4b691f (fixtures identical-side spread 5.11%).
-- U2 and U5 run in worktrees based on 0774a6f. The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U3, U4, and the html 0.0.21 release, and U7 reads the build after U9.
+- Accepted: U2 (263fbe7). Header parsing grows 3.73 times at four times the fields (1000 against 4000, identical-side spread 4.2%) against 9.63 times at d4b691f; at 8000 against 32000 it grows 6.19 times where a bare `Map` build over the same fields grows 5.20 times, so the residue is the host's allocation, and the ruling closes the linear-cost item on the 1000 reading. Gates on 263fbe7: format and lint over tracked files, typecheck, `test:src`, `test:setup`, and `test:guides` exit 0; `test:policy` exit 0 in a clean clone (the live worktrees under `.claude/worktrees/` fail it in place).
+- U5 runs in a worktree based on 0774a6f. The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U3, U4, and the html 0.0.21 release, and U7 reads the build after U9.
 
 ## Sequence
 
