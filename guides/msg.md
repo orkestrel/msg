@@ -508,7 +508,7 @@ One HTML floor serves this package, and `@orkestrel/html` owns it: the parser, t
 
 **`renderMessageHTML` sanitizes, unconditionally.** It takes the message and an optional `EmailSourceHandler`, and no sanitize option, so no call shape emits unsanitized HTML. Its pipeline runs in this order:
 
-1. `messageToHTML(message)` projects the body and judges nothing: it parses the `html` body when it is non-empty, else holds the `text` body in one `pre` element as one text node, else answers an empty document. The renderer encodes the `pre` text, and every line ending stays as the message carries it.
+1. `messageToHTML(message)` projects the body and judges nothing: it parses the `html` body when it is non-empty, else holds the `text` body in one `pre` element as one text node, else answers an empty document. The renderer encodes the `pre` text and writes each carriage return as `&#13;`, so a parse of the output reads every line ending back as the message carries it.
 2. `scanContentIds(document)` reads the `src` of each `img` through `parseContentId`, so each id compares exactly against `EmailAttachment.id`.
 3. The handler takes one call for each referenced id that an attachment's `id` matches, the first such attachment winning. An attachment the body does not reference takes no call.
 4. `rewriteImageSources(document, sources)` removes every `src` from every element and gives one back only to an `img` whose `cid:` id has a URL the handler answered. An image the message loads from elsewhere, a tracking pixel included, loses its `src` here, so this door loads no remote image.

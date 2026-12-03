@@ -202,7 +202,10 @@ None recorded.
   - The closure check (`tmp/units/closure-fix-brief.md`, one `checker` lane on Claude Haiku 5.5) read `VERDICT: FAIL A5`: the `EmailAttachment` `id` TSDoc left out the whitespace a `.msg` `Content-ID` loses. The record commit repairs it and a 107-character comment line in `shapers.ts`; `test:src` 653 and `test:guides` 34 pass on it (`tmp/lane/msgclose-*.journal`).
   - The `parseMIMEPart` test at `EML_MAX_BYTES` allocates 536,870,888 bytes; it stays, because it is the only check on the bound's edge, and `test:src` passes in 3 s on this host.
   - Process: the `.msg` unit sent mutant output to `/dev/null`; the Orchestrator sent one `oxfmt` run and one gate run to `/dev/null`.
-- Next: codec 0.0.16 reads its base64 walks through string tables (codec plan); html 0.0.22 and codec 0.0.16 publish, then msg pins both, bumps, and runs its release chain.
+- codec 0.0.16 reads its Base64 walks through value tables (codec plan § State), and html 0.0.22 writes a carriage return as `&#13;` (html plan § State); both published on 2026-12-03, each registry `dist.shasum` equal to its release pack. On the two release packs, msg's `check`, `build`, and `test:guides` pass, and `test:src` fails only the CRLF render expectation (`tmp/lane/mc16-final.journal`).
+- The pin commit sets `@orkestrel/codec` `^0.0.16` and `@orkestrel/html` `^0.0.22` by one install from the registry. The CRLF render test expects `&#13;` before the line feed and reads the text back through `parseDocument`, and the § Sanitization policy step 1 sentence names the encoding. `format:check`, `lint:check`, `check`, `build`, `npm test`, and `test:distribution` exit 0, `test:src` 653 (`tmp/lane/msg-pin16-gates.journal`).
+- Process: the Orchestrator wrote two export lists to the scratchpad through a shell redirect.
+- Next action: the release commit bumps 0.0.22 to 0.0.23, then `compare.js`, `pins.js`, and the release chain in a fresh clone, then the publish on the user's one-time code.
 
 ## Sequence
 
@@ -213,4 +216,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Next action: rule the falsify round, run its fix round, then the version bump and the release chain on the release commit.
+Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Steps 2 to 5 are done (§ State); the release chain runs on the release commit. Next action: step 6.

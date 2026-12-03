@@ -75,9 +75,9 @@
 		"test:setup": "vitest run --config vite.config.ts --no-cache --project setup"
 	},
 	"dependencies": {
-		"@orkestrel/codec": "^0.0.15",
+		"@orkestrel/codec": "^0.0.16",
 		"@orkestrel/contract": "^0.0.28",
-		"@orkestrel/html": "^0.0.21"
+		"@orkestrel/html": "^0.0.22"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.60.2",

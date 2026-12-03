@@ -2,6 +2,7 @@ import type { EmailAttachment, EmailMessage } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { renderMessageHTML, renderMessageText } from '@src/core'
 import { captureError, createRecorder } from '@orkestrel/test'
+import { parseDocument } from '@orkestrel/html'
 
 // compilers.ts holds the two doors that project a message body through the
 // `@orkestrel/html` sanitize floor. Each case builds its message from inert data.
@@ -122,8 +123,12 @@ describe('renderMessageHTML', () => {
 
 	it('renders a text-only body as escaped preformatted text', () => {
 		const message: EmailMessage = { ...EMPTY_MESSAGE, text: 'a < b & c\r\n  next' }
+		const rendered = renderMessageHTML(message)
 
-		expect(renderMessageHTML(message)).toBe('<pre>a &lt; b &amp; c\r\n  next</pre>')
+		expect(rendered).toBe('<pre>a &lt; b &amp; c&#13;\n  next</pre>')
+		expect(parseDocument(rendered).children[0]).toMatchObject({
+			children: [{ value: message.text }],
+		})
 	})
 
 	it('renders an empty string for a message with no body', () => {
