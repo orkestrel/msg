@@ -448,8 +448,8 @@ export const MSG_MIME_TYPES: readonly string[] = Object.freeze(['application/vnd
 export const FALLBACK_CHARSET = 'windows-1252'
 
 /**
- * Names the file name `extractMessage` falls back to for an attachment part carrying no
- * `filename` or `name` parameter (`'attachment'`).
+ * Names the file name `extractMessage` falls back to for an attachment part with no `filename`
+ * or `name` parameter and no subject of an enclosed message (`'attachment'`).
  */
 export const FALLBACK_ATTACHMENT_NAME = 'attachment'
 
@@ -463,6 +463,20 @@ export const FALLBACK_ATTACHMENT_NAME = 'attachment'
 export const MIME_PARAMETER_HEADERS: readonly string[] = Object.freeze([
 	'content-type',
 	'content-disposition',
+])
+
+/**
+ * Lists the lowercase MIME types of a part that encloses one whole message, which
+ * `parseMIMEPart` parses as the part's one child: `message/rfc822` and `message/global`.
+ *
+ * @remarks
+ * `message/rfc822` follows RFC 2046 § 5.2.1 and `message/global` follows RFC 6532 § 3.5, which
+ * admits a `base64` or `quoted-printable` body. `message/partial` and `message/external-body`
+ * enclose no whole message, so they stay out of the list.
+ */
+export const MIME_ENCLOSED_TYPES: readonly string[] = Object.freeze([
+	'message/rfc822',
+	'message/global',
 ])
 
 /**

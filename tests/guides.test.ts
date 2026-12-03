@@ -44,6 +44,7 @@ await new GuideCommand({
 	const { requireValue } = await import('@orkestrel/test')
 	const {
 		burnCFB,
+		collectMessages,
 		compareCFBName,
 		computeSectors,
 		createMSG,
@@ -305,6 +306,14 @@ await new GuideCommand({
 				html: '',
 				attachments: [],
 			})
+
+			const forwarded = parseMIMEPart(
+				new TextEncoder().encode('Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nHi'),
+			)
+			expect(collectMessages(forwarded).map((message) => message.subject)).toStrictEqual([
+				'',
+				'Inner',
+			])
 
 			const fields: MSGFieldData = { category: 'msg', subject: 'Hi' }
 			const projected = extractMessageFromMSG({

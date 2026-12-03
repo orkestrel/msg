@@ -11,10 +11,18 @@ import {
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_PROPERTY_START_OFFSET,
 	MSG_PROP_NAME_SIZE_OFFSET,
+	MIME_MAX_DEPTH,
 } from '@src/core'
 import { attempt, isSuccess } from '@orkestrel/contract'
 import { captureError, requireValue } from '@orkestrel/test'
-import { patchBytes, buildEml, toArrayBuffer, withByteOffset, bigBlockSizeOf } from '../../setup.js'
+import {
+	asciiBytes,
+	patchBytes,
+	buildEml,
+	toArrayBuffer,
+	withByteOffset,
+	bigBlockSizeOf,
+} from '../../setup.js'
 import { readFixture } from '../../setupServer.js'
 
 // Mirrors src/core/MSG.ts 1:1, as `.claude/rules/tests.md` § Test contract requires:
@@ -90,6 +98,47 @@ describe('MSG — eml input', () => {
 		const bytes = buildEml([['Subject', 'Minutes; draft two']], 'Body')
 		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
 		expect(message.subject).toBe('Minutes; draft two')
+	})
+
+	it('chains a forwarded message after the root and keeps its bytes as a root attachment', () => {
+		const enclosed = 'From: inner@example.test\r\nSubject: Inner\r\n\r\ninner text'
+		const bytes = buildEml(
+			[
+				['Subject', 'Outer'],
+				['Content-Type', 'multipart/mixed; boundary="ZZ"'],
+			],
+			`--ZZ\r\nContent-Type: text/plain\r\n\r\nouter text\r\n--ZZ\r\nContent-Type: message/rfc822\r\n\r\n${enclosed}\r\n--ZZ--`,
+		)
+		const { messages } = new MSG({ bytes, name: 'message.eml' }).chain
+		bytes.fill(0)
+
+		expect(messages.map((message) => [message.subject, message.from, message.text])).toEqual([
+			['Outer', '', 'outer text'],
+			['Inner', 'inner@example.test', 'inner text'],
+		])
+		expect(messages[0]?.attachments.map((attachment) => attachment.bytes)).toStrictEqual([
+			asciiBytes(enclosed),
+		])
+	})
+
+	it('gives an unnamed inline image its Content-ID as the id', () => {
+		const bytes = buildEml(
+			[['Content-Type', 'multipart/related; boundary="ZZ"']],
+			'--ZZ\r\nContent-Type: text/html\r\n\r\n<img src="cid:logo@x">\r\n' +
+				'--ZZ\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@x>\r\n\r\n' +
+				'iVBORw==\r\n--ZZ--',
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.attachments.map((attachment) => [attachment.id, attachment.mimeType])).toEqual([
+			['logo@x', 'image/png'],
+		])
+	})
+
+	it('throws MSGError CYCLE when enclosed messages nest past the maximum depth', () => {
+		const opening = 'Content-Type: message/rfc822\r\n\r\n'.repeat(MIME_MAX_DEPTH + 1)
+		const bytes = asciiBytes(`${opening}Subject: Deep\r\n\r\nleaf`)
+		const thrown = captureError(() => new MSG({ bytes, name: 'message.eml' }))
+		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
 	})
 })
 

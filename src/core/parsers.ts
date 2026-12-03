@@ -1,8 +1,8 @@
 import type { MIMEPart } from './types.js'
 import { isSafeInteger } from '@orkestrel/contract'
 import { MSGError } from './errors.js'
-import { MIME_MAX_DEPTH } from './constants.js'
-import { decodeText, extractMIMEHeaders, inferCharset } from './helpers.js'
+import { MIME_ENCLOSED_TYPES, MIME_MAX_DEPTH } from './constants.js'
+import { decodeMIMEEncoding, decodeText, extractMIMEHeaders, inferCharset } from './helpers.js'
 
 // === MIME Parsers
 
@@ -16,7 +16,11 @@ import { decodeText, extractMIMEHeaders, inferCharset } from './helpers.js'
  * the bytes after that empty line, and no byte is rewritten. A `multipart/*` part with a non-empty
  * `boundary` splits at its delimiter lines (RFC 2046 § 5.1.1): the line end before a delimiter
  * belongs to the delimiter, the preamble and the epilogue are ignored, an empty part is skipped,
- * and a missing close delimiter ends the last part at the body's end.
+ * and a missing close delimiter ends the last part at the body's end. A part whose type
+ * {@link MIME_ENCLOSED_TYPES} lists holds one child, the enclosed message's root part, parsed one
+ * level deeper from the body after its `base64` or `quoted-printable` transfer decoding, and from
+ * the body itself under any other encoding; a body that decodes to no byte yields no child. The
+ * depth bound counts enclosed levels as it counts multipart levels.
  *
  * @param bytes - The part's bytes, header block first
  * @param depth - Nesting depth of this part. Default: `0`
@@ -35,7 +39,7 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 		throw new MSGError('RANGE', 'MIME part depth is not a non-negative safe integer', { depth })
 	}
 	if (depth > MIME_MAX_DEPTH) {
-		throw new MSGError('CYCLE', 'MIME multipart nesting exceeds maximum depth', {
+		throw new MSGError('CYCLE', 'MIME part nesting exceeds maximum depth', {
 			depth,
 			max: MIME_MAX_DEPTH,
 		})
@@ -54,7 +58,16 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 
 	const headers = extractMIMEHeaders(decodeText(header, inferCharset(header)) ?? '')
 	const contentType = headers.get('content-type')
-	const primaryType = ((contentType?.value ?? '').split(';')[0] ?? '').trim().toLowerCase()
+	const primaryType = (contentType?.value ?? '').toLowerCase()
+	if (MIME_ENCLOSED_TYPES.includes(primaryType)) {
+		const encoding = (headers.get('content-transfer-encoding')?.value ?? '').toLowerCase()
+		// An identity encoding parses the view itself, so the enclosed parts stay views over the input.
+		const decoded =
+			encoding === 'base64' || encoding === 'quoted-printable'
+				? decodeMIMEEncoding(body, encoding)
+				: body
+		return { headers, body, parts: decoded.length === 0 ? [] : [parseMIMEPart(decoded, depth + 1)] }
+	}
 	const boundary = contentType?.params.get('boundary') ?? ''
 	if (!primaryType.startsWith('multipart/') || boundary === '') return { headers, body, parts: [] }
 

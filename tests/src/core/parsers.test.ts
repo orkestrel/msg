@@ -1,3 +1,4 @@
+import type { MIMEPart } from '@src/core'
 import { describe, it, expect } from 'vitest'
 import { isMSGError, MIME_MAX_DEPTH, parseMIMEPart } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
@@ -9,6 +10,19 @@ import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
 
 const MIXED = [['Content-Type', 'multipart/mixed; boundary="XYZ"']] as const
 const EVERY_BYTE = String.fromCharCode(...Array.from({ length: 256 }, (_, index) => index))
+const ENCLOSED = 'Subject: Inner\r\nContent-Type: text/plain\r\n\r\ninner text'
+const ENCLOSED_TYPES: readonly string[] = [
+	'message/rfc822',
+	'message/global',
+	'Message/RFC822; x-note=forwarded',
+	'message/rfc822 (forwarded)',
+]
+// Each row reads [transfer encoding, the encoded form of a message whose subject is 'Café'].
+const ENCLOSED_ENCODINGS: ReadonlyArray<readonly [string, string]> = [
+	['base64', btoa('Subject: Caf\xc3\xa9\r\n\r\ninner text').replace(/(.{20})/g, '$1\r\n')],
+	['quoted-printable', 'Subject: Caf=C3=A9\r\n\r\ninner =\r\ntext'],
+	['8bit', 'Subject: Caf\xc3\xa9\r\n\r\ninner text'],
+]
 
 // Each row reads [title, multipart body, expected child bodies].
 const DELIMITER_RULES: ReadonlyArray<readonly [string, string, readonly string[]]> = [
@@ -203,5 +217,116 @@ describe('parseMIMEPart', () => {
 
 		expect(isMSGError(thrown)).toBe(true)
 		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
+	})
+
+	it('parses a message/rfc822 body as its one child, a view over the input', () => {
+		const raw = buildEml([['Content-Type', 'message/rfc822']], ENCLOSED)
+		const part = parseMIMEPart(raw)
+		const child = requireValue(part.parts[0])
+
+		expect(part.parts).toHaveLength(1)
+		expect(part.body).toEqual(asciiBytes(ENCLOSED))
+		expect(child.headers.get('subject')?.value).toBe('Inner')
+		expect(child.body).toEqual(asciiBytes('inner text'))
+		expect(child.body.buffer).toBe(raw.buffer)
+	})
+
+	it.each(ENCLOSED_TYPES)('reads %s as an enclosing type', (contentType) => {
+		const part = parseMIMEPart(buildEml([['Content-Type', contentType]], ENCLOSED))
+		expect(part.parts.map((child) => child.headers.get('subject')?.value)).toEqual(['Inner'])
+	})
+
+	it.each(ENCLOSED_ENCODINGS)(
+		'parses a message/global body after its %s transfer decoding',
+		(encoding, body) => {
+			const part = parseMIMEPart(
+				buildEml(
+					[
+						['Content-Type', 'message/global'],
+						['Content-Transfer-Encoding', encoding],
+					],
+					body,
+				),
+			)
+			const child = requireValue(part.parts[0])
+			expect(part.body).toEqual(asciiBytes(body))
+			expect(child.headers.get('subject')?.value).toBe('Café')
+			expect(child.body).toEqual(asciiBytes('inner text'))
+		},
+	)
+
+	it('parses a base64 message/rfc822 body after decoding it', () => {
+		const part = parseMIMEPart(
+			buildEml(
+				[
+					['Content-Type', 'message/rfc822'],
+					['Content-Transfer-Encoding', 'BASE64'],
+				],
+				btoa(ENCLOSED),
+			),
+		)
+		expect(part.parts.map((child) => child.headers.get('subject')?.value)).toEqual(['Inner'])
+	})
+
+	it.each([
+		['an empty body', '7bit', ''],
+		['a base64 body that decodes to no byte', 'base64', ' \r\n=\r\n'],
+	])('gives an enclosing part no child for %s', (_title, encoding, body) => {
+		const part = parseMIMEPart(
+			buildEml(
+				[
+					['Content-Type', 'message/rfc822'],
+					['Content-Transfer-Encoding', encoding],
+				],
+				body,
+			),
+		)
+		expect(part.parts).toEqual([])
+		expect(part.body).toEqual(asciiBytes(body))
+	})
+
+	it.each(['message/partial; id="a"; number=1', 'message/external-body; access-type=URL'])(
+		'gives a %s part no child',
+		(contentType) => {
+			const part = parseMIMEPart(buildEml([['Content-Type', contentType]], ENCLOSED))
+			expect(part.parts).toEqual([])
+		},
+	)
+
+	it('reads a truncated enclosed message as headers with an empty body', () => {
+		const part = parseMIMEPart(
+			buildEml([['Content-Type', 'message/rfc822']], 'Subject: Cut\r\nFrom: cut@exa'),
+		)
+		const child = requireValue(part.parts[0])
+		expect(child.headers.get('subject')?.value).toBe('Cut')
+		expect(child.body).toEqual(new Uint8Array(0))
+	})
+
+	it('parses enclosure nesting at the maximum depth', () => {
+		const opening = 'Content-Type: message/rfc822\r\n\r\n'.repeat(MIME_MAX_DEPTH)
+		const deepest = Array.from({ length: MIME_MAX_DEPTH }).reduce<MIMEPart>(
+			(part) => requireValue(part.parts[0]),
+			parseMIMEPart(asciiBytes(`${opening}Subject: Deep\r\n\r\nleaf`)),
+		)
+		expect(deepest.headers.get('subject')?.value).toBe('Deep')
+	})
+
+	it.each([
+		['enclosure alone', 'Content-Type: message/rfc822\r\n\r\n'.repeat(MIME_MAX_DEPTH + 1)],
+		[
+			'enclosure under multipart nesting',
+			[
+				...Array.from(
+					{ length: MIME_MAX_DEPTH },
+					(_, level) =>
+						`Content-Type: multipart/mixed; boundary="L${level}"\r\n\r\n--L${level}\r\n`,
+				),
+				'Content-Type: message/rfc822\r\n\r\n',
+			].join(''),
+		],
+	])('throws MSGError CYCLE when %s nests past the maximum depth', (_title, opening) => {
+		const thrown = captureError(() => parseMIMEPart(asciiBytes(`${opening}Subject: Deep\r\n\r\nx`)))
+		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
+		expect(isMSGError(thrown) && thrown.context?.depth).toBe(MIME_MAX_DEPTH + 1)
 	})
 })

@@ -129,8 +129,9 @@ The CFB layout offsets and sizes, the MSG/EML sniffing tables, the MAPI field na
 | `EML_MIME_TYPES`                    | const | `readonly string[]`                                          | Lists the MIME types sniffed as the `'eml'` `EmailFormat`, the RFC 2822 / MIME email files.                                                                                   |
 | `MSG_MIME_TYPES`                    | const | `readonly string[]`                                          | Lists the MIME types sniffed as the `'msg'` `EmailFormat`, the Outlook binary email files.                                                                                    |
 | `FALLBACK_CHARSET`                  | const | `"windows-1252"`                                             | Names the charset a byte run that is not strict UTF-8 decodes in when no usable label names one (`'windows-1252'`).                                                           |
-| `FALLBACK_ATTACHMENT_NAME`          | const | `"attachment"`                                               | Names the file name `extractMessage` falls back to for an attachment part carrying no `filename` or `name` parameter (`'attachment'`).                                        |
+| `FALLBACK_ATTACHMENT_NAME`          | const | `"attachment"`                                               | Names the file name `extractMessage` falls back to for an attachment part with no `filename` or `name` parameter and no subject of an enclosed message (`'attachment'`).      |
 | `MIME_PARAMETER_HEADERS`            | const | `readonly string[]`                                          | Lists the lowercase header names whose value `extractMIMEHeaders` reads as a value and a parameter list (RFC 2045 § 5.1, RFC 2183): `content-type` and `content-disposition`. |
+| `MIME_ENCLOSED_TYPES`               | const | `readonly string[]`                                          | Lists the lowercase MIME types of a part that encloses one whole message, which `parseMIMEPart` parses as the part's one child: `message/rfc822` and `message/global`.        |
 | `MIME_EXTENSIONS`                   | const | `ReadonlyMap<string, string>`                                | Maps a common MIME type to the file extension `inferExtension` gives it during file extraction.                                                                               |
 | `MIME_MAX_DEPTH`                    | const | `50`                                                         | Caps the multipart nesting depth `parseMIMEPart` accepts (50).                                                                                                                |
 
@@ -264,10 +265,12 @@ The value shapers from [`shapers.ts`](../src/core/shapers.ts) build a finished v
 | `burnCFB`               | function | `(entries: readonly MSGBurnerEntry[]) => Uint8Array` | Reconstitutes a valid CFB (Compound Binary File) binary from a flat list of `MSGBurnerEntry` descriptors — root storage at index 0, its children reachable through `children` indices. |
 | `extractMessageFromMSG` | function | `(reader: MSGSourceInterface) => EmailMessage`       | Extracts one `EmailMessage` from the field data and attachments of a parsed MSG source; a corrupt attachment is skipped rather than fatal.                                             |
 | `extractMessage`        | function | `(part: MIMEPart) => EmailMessage`                   | Extracts one `EmailMessage` by walking a parsed `MIMEPart` tree for its text, HTML, and attachments.                                                                                   |
+| `collectMessages`       | function | `(root: MIMEPart) => readonly EmailMessage[]`        | Collects the root message of a parsed `MIMEPart` tree, then each message a part `MIME_ENCLOSED_TYPES` lists encloses, depth-first in document order, through `extractMessage`.         |
 
 ```ts
 import {
 	burnCFB,
+	collectMessages,
 	extractMessage,
 	extractMessageFromMSG,
 	MSG_CATEGORY_ROOT,
@@ -283,6 +286,11 @@ burnCFB(entries) // Uint8Array — a standalone CFB binary
 const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 extractMessage(part) // EmailMessage — { from: '', to: [], subject: 'Hi', text: 'Body text', ... }
 
+const forwarded = parseMIMEPart(
+	new TextEncoder().encode('Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nHi'),
+)
+collectMessages(forwarded).map((message) => message.subject) // ['', 'Inner']
+
 const fields: MSGFieldData = { category: 'msg', subject: 'Hi' }
 extractMessageFromMSG({
 	parse: () => fields,
@@ -295,7 +303,7 @@ extractMessageFromMSG({
 
 ### Parsers
 
-MIME-tree parsing from [`parsers.ts`](../src/core/parsers.ts) — the recursive coercion from raw bytes to a typed tree, built on `helpers.ts`'s header parser. Every part's `body` is a view over the input bytes, so an 8bit or binary part keeps its exact bytes.
+MIME-tree parsing from [`parsers.ts`](../src/core/parsers.ts) — the recursive coercion from raw bytes to a typed tree, built on `helpers.ts`'s header parser. Every part's `body` is a view over the input bytes, or over the decoded body of a `base64` or `quoted-printable` enclosed message for the parts inside it, so an 8bit or binary part keeps its exact bytes.
 
 | Name            | Kind     | Signature                                         | Summary                                                                                                                          |
 | --------------- | -------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |

@@ -88,7 +88,7 @@ import {
 	readMicrosoftUUID,
 } from './helpers.js'
 import { parseMIMEPart } from './parsers.js'
-import { burnCFB, extractMessage, extractMessageFromMSG } from './shapers.js'
+import { burnCFB, collectMessages, extractMessageFromMSG } from './shapers.js'
 
 // === MSG
 
@@ -206,9 +206,7 @@ export class MSG implements MSGInterface {
 			const message = extractMessageFromMSG(source)
 			this.#chain = { format: 'msg', messages: [message] }
 		} else {
-			const root = parseMIMEPart(bytes)
-			const message = extractMessage(root)
-			this.#chain = { format: 'eml', messages: [message] }
+			this.#chain = { format: 'eml', messages: collectMessages(parseMIMEPart(bytes)) }
 		}
 	}
 

@@ -9,6 +9,7 @@ import type {
 import { isNonNegativeInteger } from '@orkestrel/contract'
 import {
 	FALLBACK_ATTACHMENT_NAME,
+	MIME_ENCLOSED_TYPES,
 	MSG_BURNER_DIFAT_HEADER_SLOTS,
 	MSG_BURNER_DIFAT_SECTOR_MARKER,
 	MSG_BURNER_FAT_SECTOR_MARKER,
@@ -463,8 +464,25 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  * Extracts one {@link EmailMessage} by walking a parsed {@link MIMEPart} tree for its text, HTML,
  * and attachments.
  *
+ * @remarks
+ * The walk reads the parts in document order. A multipart part with children contributes its
+ * children. A `text/plain` or `text/html` part, or a part with no type, whose disposition is not
+ * `attachment` is body text, decoded in its `charset`; the texts of one type join in order. Every
+ * other part is one attachment carrying its transfer-decoded bytes, its lowercase type, and `id`
+ * when it carries a `Content-ID`, without its angle brackets and surrounding whitespace. A part
+ * {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never descends into it,
+ * because its parts belong to the enclosed message. An attachment's name is the `filename`
+ * parameter, else the `name` parameter, else, for an enclosed message with a subject, that
+ * decoded subject with `.eml` appended, else {@link FALLBACK_ATTACHMENT_NAME}.
+ *
  * @param part - Root MIMEPart from parseMIMEPart
  * @returns Structured EmailMessage
+ *
+ * @example
+ * ```ts
+ * const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
+ * extractMessage(part).text // 'Body text'
+ * ```
  */
 export function extractMessage(part: MIMEPart): EmailMessage {
 	const from = extractAddresses(part.headers.get('from')?.value ?? '').join(', ')
@@ -475,74 +493,39 @@ export function extractMessage(part: MIMEPart): EmailMessage {
 	const parsed = rawDate === undefined ? undefined : new Date(rawDate)
 	const date = parsed === undefined || isNaN(parsed.getTime()) ? undefined : parsed
 
-	const collectedText: string[] = []
-	const collectedHTML: string[] = []
-	const attachments: EmailAttachment[] = []
-	const pending = [part]
-
-	while (pending.length > 0) {
-		const current = pending.pop()
-		if (current === undefined) break
-		const contentType = current.headers.get('content-type')
-		const disposition = current.headers.get('content-disposition')
-		const transferEncoding = current.headers.get('content-transfer-encoding')
-
-		const primaryType = ((contentType?.value ?? 'text/plain').split(';')[0] ?? '')
-			.trim()
-			.toLowerCase()
-		const encoding = (transferEncoding?.value ?? '7bit').trim()
-		const charset = contentType?.params.get('charset')
-		const dispositionKind = (disposition?.value ?? '').trim().toLowerCase()
-
-		if (primaryType.startsWith('multipart/')) {
-			const indices = Array.from(
-				{ length: current.parts.length },
-				(_, i) => current.parts.length - 1 - i,
-			)
-			for (const index of indices) {
-				const child = current.parts[index]
-				if (child !== undefined) pending.push(child)
-			}
-			continue
+	const leaves = [part].flatMap(function scanLeaves(current: MIMEPart): readonly MIMEPart[] {
+		const type = (current.headers.get('content-type')?.value ?? '').toLowerCase()
+		return MIME_ENCLOSED_TYPES.includes(type) || current.parts.length === 0
+			? [current]
+			: current.parts.flatMap(scanLeaves)
+	})
+	const contents = leaves.map((leaf) => {
+		const contentType = leaf.headers.get('content-type')
+		const disposition = leaf.headers.get('content-disposition')
+		const declared = (contentType?.value ?? '').toLowerCase()
+		const mimeType = declared === '' ? 'text/plain' : declared
+		const encoding = leaf.headers.get('content-transfer-encoding')?.value ?? '7bit'
+		const attached = (disposition?.value ?? '').toLowerCase() === 'attachment'
+		if (!attached && (mimeType === 'text/plain' || mimeType === 'text/html')) {
+			const text = decodeMIMEText(leaf.body, encoding, contentType?.params.get('charset'))
+			return mimeType === 'text/plain'
+				? { text, html: '', attachments: [] }
+				: { text: '', html: text, attachments: [] }
 		}
-
-		const isAttachmentPart = dispositionKind === 'attachment'
-
-		if (isAttachmentPart) {
-			const name =
+		// Only an enclosed part reaches this line with a child: the enclosed message's root.
+		const subject = decodeMIMEWords(leaf.parts[0]?.headers.get('subject')?.value ?? '')
+		const id = (leaf.headers.get('content-id')?.value ?? '').replace(/^<|>$/g, '').trim()
+		const attachment: EmailAttachment = {
+			name:
 				disposition?.params.get('filename') ??
 				contentType?.params.get('name') ??
-				FALLBACK_ATTACHMENT_NAME
-			const bytes = decodeMIMEEncoding(current.body, encoding)
-			attachments.push({
-				name: decodeMIMEWords(name),
-				mimeType: primaryType,
-				bytes,
-			})
-			continue
+				(subject === '' ? FALLBACK_ATTACHMENT_NAME : `${subject}.eml`),
+			mimeType,
+			bytes: decodeMIMEEncoding(leaf.body, encoding),
+			...(id === '' ? {} : { id }),
 		}
-
-		if (primaryType === 'text/plain') {
-			collectedText.push(decodeMIMEText(current.body, encoding, charset))
-			continue
-		}
-
-		if (primaryType === 'text/html') {
-			collectedHTML.push(decodeMIMEText(current.body, encoding, charset))
-			continue
-		}
-
-		// Inline binary parts with a filename become attachments
-		const inlineName = contentType?.params.get('name') ?? disposition?.params.get('filename')
-		if (inlineName !== undefined) {
-			const bytes = decodeMIMEEncoding(current.body, encoding)
-			attachments.push({
-				name: decodeMIMEWords(inlineName),
-				mimeType: primaryType,
-				bytes,
-			})
-		}
-	}
+		return { text: '', html: '', attachments: [attachment] }
+	})
 
 	return {
 		from,
@@ -550,8 +533,39 @@ export function extractMessage(part: MIMEPart): EmailMessage {
 		cc,
 		subject: decodeMIMEWords(part.headers.get('subject')?.value ?? ''),
 		date,
-		text: collectedText.join(''),
-		html: collectedHTML.join(''),
-		attachments,
+		text: contents.map((content) => content.text).join(''),
+		html: contents.map((content) => content.html).join(''),
+		attachments: contents.flatMap((content) => content.attachments),
 	}
+}
+
+/**
+ * Collects the root message of a parsed {@link MIMEPart} tree, then each message a part
+ * {@link MIME_ENCLOSED_TYPES} lists encloses, depth-first in document order, through
+ * {@link extractMessage}.
+ *
+ * @remarks
+ * An enclosed message's own enclosed messages follow it before its next sibling, so a message
+ * forwarded inside a forwarded message reads after the message that carries it. Each part is
+ * visited once by this walk and once by its own message's walk.
+ *
+ * @param root - Root MIMEPart from parseMIMEPart
+ * @returns The root message, then every enclosed message
+ *
+ * @example
+ * ```ts
+ * const root = parseMIMEPart(
+ * 	new TextEncoder().encode('Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nHi'),
+ * )
+ * collectMessages(root).map((message) => message.subject) // ['', 'Inner']
+ * ```
+ */
+export function collectMessages(root: MIMEPart): readonly EmailMessage[] {
+	const enclosed = [root].flatMap(function scanMessages(part: MIMEPart): readonly MIMEPart[] {
+		const type = (part.headers.get('content-type')?.value ?? '').toLowerCase()
+		return part.parts.flatMap((child) =>
+			MIME_ENCLOSED_TYPES.includes(type) ? [child, ...scanMessages(child)] : scanMessages(child),
+		)
+	})
+	return [root, ...enclosed].map((part) => extractMessage(part))
 }

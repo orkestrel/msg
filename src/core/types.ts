@@ -328,7 +328,9 @@ export interface MIMEHeader {
  * - `headers` — parsed header map keyed by lowercase name
  * - `body` — a view over the bytes `parseMIMEPart` received after the header block and its
  *   empty line, for every part, multipart containers included; no byte is rewritten
- * - `parts` — the multipart children in document order, empty for any other part
+ * - `parts` — the multipart children in document order; for a part whose type
+ *   `MIME_ENCLOSED_TYPES` lists, the enclosed message's root part alone, absent when its body
+ *   decodes to no byte; empty for any other part
  */
 export interface MIMEPart {
 	readonly headers: ReadonlyMap<string, MIMEHeader>
@@ -382,7 +384,8 @@ export interface EmailMessage {
  *
  * @remarks
  * - `format` — detected file format ('eml' or 'msg')
- * - `messages` — extracted messages (always length 1 for single-file formats)
+ * - `messages` — extracted messages, the file's root message first; for `.eml` input, each
+ *   message a part `MIME_ENCLOSED_TYPES` lists encloses follows, depth-first in document order
  */
 export interface EmailChain {
 	readonly format: EmailFormat
