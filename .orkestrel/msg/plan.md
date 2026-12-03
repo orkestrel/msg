@@ -156,6 +156,7 @@ Every other finding enters § Deferrals.
 | A multipart part without a `boundary` parameter stays one leaf | a real file that carries one |
 | The mbox `From ` line | an mbox consumer |
 | A browser test project for `core` | the package adds one |
+| An `attachMethod` member on `MSGFieldData`; the TSDoc states that `PidTagAttachMethod` sets `embedded` and has no member | a consumer needs the method beyond `embedded` |
 | `decodeMIMEBase64` reuses codec `decodeBase64` after its normalization instead of the host `atob` | codec 0.0.15 publishes and an interleaved reading favors it; the user ruled the codec visit on 2026-12-03 (`/home/user/codec/.orkestrel/codec/plan.md`) |
 
 ## Open decisions
@@ -187,6 +188,8 @@ None recorded.
   - Ruling on the import cycle U9 adds, `helpers.ts` importing `parseContentId` from `parsers.ts`, which imports `helpers.ts`: it stands. `.claude/rules/architecture.md` § Kind purity keeps the leaf pair class-free, and `parsers.ts` imports no implementation class; veneer's `src/browser/helpers.ts` and `src/browser/parsers.ts` ship the same cycle. `parseContentId` is a `parse*` coercion returning `string | undefined`, so it stays in `parsers.ts`.
   - Gates on bf0e8e7 in the clean clone `tmp/mg`, on the html candidate: `format:check`, `lint:check`, `check`, `build`, `test:src` (615), `test:setup` (64), `test:tree` (5), `test:guides`, `test:policy` (188, 1 skipped), and `test:config` (667, 16 skipped) exit 0 (`tmp/lane/mg9.journal`). `test:distribution` waits for the html 0.0.21 publish.
 - Accepted: U7, read by the Orchestrator on bf0e8e7 in `tmp/mg` (`tmp/probes/u7.ts`, `tmp/lane/mu7.journal`). Each path grows within its bar of linear from N to 4N, the bar 4 × (1 + the identical-side spread): `.eml` parse 3.360 (bar 4.154), `.msg` parse 2.204 (bar 4.107), and `.msg` burn 3.905 (bar 4.346) at N = 1000000 over 9 interleaved fresh processes; `renderMessageHTML` 4.289 (bar 5.458) at 200 rows over 15 rounds, where the quadratic control reads 24.107.
+- Accepted: U8 (2bed441, from worktree commit 9baf3c6 on e1d2c8f; report in the session, journals `tmp/lane/mu8-wt/`). The guide, the README, and the TSDoc of `constants.ts`, `shapers.ts`, and `types.ts` state what e1d2c8f does: the 13 carried sentences and 11 more the sweep found; the guide adds § Sanitization policy with the H5 and H8 compositions, and `tests/guides.test.ts` runs its four fences; `engines.node` reads `>=22.18.0`. The `src/` diff holds comment lines alone. Gates in the worktree: `format:check`, `lint:check`, `check`, `test:guides` (34), `test:src` (615), `test:tree` (5), and `test:policy` (188, 1 skipped) exit 0.
+  - Rulings on its unknowns: `attachMethod` stays prose and enters § Deferrals; `tests/guides.test.ts` imports `@orkestrel/markdown` for the H8 fence, so U9-0 declares it in `devDependencies`; the fence values were read on the html candidate, so `test:guides` reruns after U9-0.
 
 ## Sequence
 
@@ -197,4 +200,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, and U7 are accepted (§ State). Next action: U8, then the falsify round; the publish install (U9-0) and the release chain follow html 0.0.21.
+Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Next action: the publish install (U9-0) with `@orkestrel/markdown` declared, `test:guides` and the gates on it, the falsify round, then the release chain.
