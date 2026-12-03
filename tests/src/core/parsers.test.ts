@@ -1,6 +1,6 @@
 import type { MIMEPart } from '@src/core'
 import { describe, it, expect } from 'vitest'
-import { isMSGError, MIME_MAX_DEPTH, parseMIMEPart } from '@src/core'
+import { isMSGError, MIME_MAX_DEPTH, parseContentId, parseMIMEPart } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
 
@@ -97,6 +97,32 @@ const HEADER_RULES: ReadonlyArray<readonly [string, Uint8Array, string | undefin
 		'x',
 	],
 ]
+
+// Each row reads [title, URL, expected id].
+const CONTENT_ID_RULES: ReadonlyArray<readonly [string, string, string | undefined]> = [
+	['the text after the scheme', 'cid:logo@example.test', 'logo@example.test'],
+	['the id in its own case', 'cid:Logo@Example.test', 'Logo@Example.test'],
+	['a percent-encoded id decoded', 'cid:%61@x', 'a@x'],
+	['a percent-encoded UTF-8 id decoded', 'cid:caf%C3%A9@x', 'café@x'],
+	['an uppercase scheme', 'CID:logo%40example.test', 'logo@example.test'],
+	['a mixed-case scheme', 'Cid:a@x', 'a@x'],
+	['a character reference in the scheme', 'c&#105;d:logo@example.test', 'logo@example.test'],
+	['a scheme after leading whitespace', ' \tcid:a@x', 'a@x'],
+	['no id for a relative URL', 'logo.png', undefined],
+	['no id for a relative path holding the scheme', './cid:a@x', undefined],
+	['no id for another scheme', 'https://example.test/cid:a@x', undefined],
+	['no id for a scheme that ends in cid', 'xcid:a@x', undefined],
+	['no id for a refused scheme', 'data:image/png;base64,AAAA', undefined],
+	['no id for an empty id', 'cid:', undefined],
+	['no id for an id whose bytes are not UTF-8', 'cid:%E9@x', undefined],
+	['no id for an empty value', '', undefined],
+]
+
+describe('parseContentId', () => {
+	it.each(CONTENT_ID_RULES)('reads %s', (_title, url, expected) => {
+		expect(parseContentId(url)).toBe(expected)
+	})
+})
 
 describe('parseMIMEPart', () => {
 	it('parses a small multipart message into its child parts', () => {

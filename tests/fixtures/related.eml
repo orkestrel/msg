@@ -1,0 +1,33 @@
+From: Ada Lovelace <ada@example.test>
+To: Team <team@example.test>
+Subject: Quarterly report
+Date: Tue, 01 Dec 2026 09:30:00 +0000
+Message-ID: <quarterly.report@example.test>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="related-boundary"; type="text/html"
+
+This is a multi-part message in MIME format.
+--related-boundary
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><head><title>Quarterly report</title><style>p { color: navy; }</style=
+></head><body><p>Hello team,</p><p>The revenue chart follows.</p><img src=
+=3D"cid:chart@example.test" alt=3D"Revenue chart" width=3D"600"><img src=3D=
+"https://tracker.example.test/open.gif" width=3D"1" height=3D"1" alt=3D""><=
+script>track()</script><p>Regards,<br>Ada</p></body></html>
+--related-boundary
+Content-Type: image/png; name="chart.png"
+Content-Transfer-Encoding: base64
+Content-ID: <chart@example.test>
+Content-Disposition: inline; filename="chart.png"
+
+iVBORw0KGgo=
+--related-boundary
+Content-Type: application/pdf; name="report.pdf"
+Content-Transfer-Encoding: base64
+Content-ID: <report@example.test>
+Content-Disposition: attachment; filename="report.pdf"
+
+JVBERi0xLjQK
+--related-boundary--

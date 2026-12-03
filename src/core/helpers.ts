@@ -1,7 +1,16 @@
-import type { EmailFormat, MIMEHeader } from './types.js'
+import type { HTMLDocument } from '@orkestrel/html'
+import type { EmailFormat, EmailMessage, MIMEHeader } from './types.js'
 import { isUTF8 } from '@orkestrel/codec'
 import { attempt, isSafeInteger } from '@orkestrel/contract'
+import {
+	findAttribute,
+	lowercaseASCII,
+	parseDocument,
+	pruneDocument,
+	walkNodes,
+} from '@orkestrel/html'
 import { MSGError } from './errors.js'
+import { parseContentId } from './parsers.js'
 import {
 	EML_EXTENSIONS,
 	EML_MIME_TYPES,
@@ -1227,4 +1236,118 @@ export function inferExtension(mimeType?: string, fileName?: string): string {
 	}
 
 	return '.bin'
+}
+
+// === HTML Projection Helpers
+
+/**
+ * Projects a message's body onto an `@orkestrel/html` document: the parsed `html` body when it is
+ * non-empty, else one `pre` element holding the `text` body, else an empty document.
+ *
+ * @remarks
+ * The projection is inert: it judges no URL and drops no node, so a caller composes it with the
+ * `@orkestrel/html` sanitize floor, as {@link renderMessageHTML} and {@link renderMessageText} do.
+ * The `pre` element holds the text as one text node, so its line endings and spaces stay as the
+ * message carries them.
+ *
+ * @param message - The message whose body to project
+ * @returns The body's document, which the caller owns
+ *
+ * @example
+ * ```ts
+ * const message = extractMessage(parseMIMEPart(new TextEncoder().encode('\r\nPlain body')))
+ * messageToHTML(message).children[0] // a `pre` element holding the text 'Plain body'
+ * ```
+ */
+export function messageToHTML(message: EmailMessage): HTMLDocument {
+	if (message.html !== '') return parseDocument(message.html)
+	if (message.text === '') return { category: 'document', children: [] }
+	return {
+		category: 'document',
+		children: [
+			{
+				category: 'element',
+				name: 'pre',
+				attributes: [],
+				children: [{ category: 'text', value: message.text }],
+			},
+		],
+	}
+}
+
+/**
+ * Scans a document for the `Content-ID` values its `img` elements reference through a `cid:`
+ * `src` URL.
+ *
+ * @remarks
+ * Each `src` reads through {@link parseContentId}, so the ids compare exactly against
+ * `EmailAttachment.id`. Any other element and any other URL contribute nothing.
+ *
+ * @param document - The document to scan, such as the one {@link messageToHTML} returns
+ * @returns The referenced ids, in document order
+ *
+ * @example
+ * ```ts
+ * const message = extractMessage(
+ * 	parseMIMEPart(
+ * 		new TextEncoder().encode('Content-Type: text/html\r\n\r\n<img src="cid:logo%40example.test">'),
+ * 	),
+ * )
+ * scanContentIds(messageToHTML(message)) // Set { 'logo@example.test' }
+ * ```
+ */
+export function scanContentIds(document: HTMLDocument): ReadonlySet<string> {
+	return new Set(
+		walkNodes(document).flatMap((node) => {
+			if (node.category !== 'element' || node.name !== 'img') return []
+			const id = parseContentId(findAttribute(node, 'src') ?? '')
+			return id === undefined ? [] : [id]
+		}),
+	)
+}
+
+/**
+ * Rewrites the `src` attributes of a document: removes every `src` from every element and gives
+ * one back only to an `img` whose `cid:` id has a URL in `sources`.
+ *
+ * @remarks
+ * The rewrite runs on `pruneDocument` from `@orkestrel/html`, which answers an empty document
+ * when a step throws. An `img` reads its id through {@link parseContentId}, and its `src` takes
+ * the URL that `sources` maps the id to, at the attribute's own position. The returned document
+ * judges no URL: a caller applies the sanitize floor to it, as {@link renderMessageHTML} does.
+ *
+ * @param document - The document to rewrite
+ * @param sources - The URL each referenced id resolves to
+ * @returns The rewritten document; the input stays unchanged
+ *
+ * @example
+ * ```ts
+ * const message = extractMessage(
+ * 	parseMIMEPart(
+ * 		new TextEncoder().encode('Content-Type: text/html\r\n\r\n<img src="cid:logo@example.test">'),
+ * 	),
+ * )
+ * const sources = new Map([['logo@example.test', 'https://cdn.example.test/logo.png']])
+ * rewriteImageSources(messageToHTML(message), sources) // the img's src reads the CDN URL
+ * ```
+ */
+export function rewriteImageSources(
+	document: HTMLDocument,
+	sources: ReadonlyMap<string, string>,
+): HTMLDocument {
+	const [rewritten] = pruneDocument(document, (node) => {
+		if (node.category !== 'element') return [node]
+		const id = node.name === 'img' ? parseContentId(findAttribute(node, 'src') ?? '') : undefined
+		const source = id === undefined ? undefined : sources.get(id)
+		return [
+			{
+				...node,
+				attributes: node.attributes.flatMap((attribute) => {
+					if (lowercaseASCII(attribute.name) !== 'src') return [attribute]
+					return source === undefined ? [] : [{ name: 'src', value: source }]
+				}),
+			},
+		]
+	})
+	return rewritten
 }

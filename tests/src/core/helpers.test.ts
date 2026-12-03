@@ -1,6 +1,12 @@
+import type { HTMLDocument } from '@orkestrel/html'
+import type { EmailMessage } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { decodeBase64, decodeUTF16LE, encodeUTF8 } from '@orkestrel/codec'
+import { parseDocument, renderHTML } from '@orkestrel/html'
 import {
+	messageToHTML,
+	scanContentIds,
+	rewriteImageSources,
 	isMSGFile,
 	MSG,
 	MSG_CODEPAGES,
@@ -54,6 +60,39 @@ import { buildCompressedRTF, frameCompressedRTF, readFixture } from '../../setup
 
 const HELLO = [104, 101, 108, 108, 111]
 const REPLACEMENT = String.fromCodePoint(0xfffd)
+
+const EMPTY_MESSAGE: EmailMessage = Object.freeze({
+	from: '',
+	to: [],
+	cc: [],
+	subject: '',
+	date: undefined,
+	text: '',
+	html: '',
+	attachments: [],
+})
+const CHART_URL = 'blob:https://app.example.test/0f3c'
+// A hand-built document whose attribute names keep the uppercase the parser would fold.
+const UPPERCASE_SOURCES: HTMLDocument = {
+	category: 'document',
+	children: [
+		{
+			category: 'element',
+			name: 'img',
+			attributes: [
+				{ name: 'SRC', value: 'cid:chart@example.test' },
+				{ name: 'alt', value: 'Chart' },
+			],
+			children: [],
+		},
+		{
+			category: 'element',
+			name: 'img',
+			attributes: [{ name: 'Src', value: 'https://tracker.example.test/p.gif' }],
+			children: [],
+		},
+	],
+}
 
 // Each row reads [encoded text, decoded text], both as one byte per character.
 const QUOTED_PRINTABLE_RULES: ReadonlyArray<readonly [string, string]> = [
@@ -1354,5 +1393,160 @@ describe('formatEmailAddress', () => {
 
 	it('returns an empty string when neither is given', () => {
 		expect(formatEmailAddress(undefined, undefined)).toBe('')
+	})
+})
+
+describe('messageToHTML', () => {
+	it('parses a non-empty HTML body and ignores the text body', () => {
+		const document = messageToHTML({ ...EMPTY_MESSAGE, html: '<p>Hi</p>', text: 'Plain' })
+
+		expect(document).toStrictEqual({
+			category: 'document',
+			children: [
+				{
+					category: 'element',
+					name: 'p',
+					attributes: [],
+					children: [{ category: 'text', value: 'Hi' }],
+				},
+			],
+		})
+	})
+
+	it('keeps every URL and handler attribute of the HTML body', () => {
+		const html = '<img src="javascript:x()" onclick="y()"><a href="data:text/html,z">z</a>'
+
+		expect(renderHTML(messageToHTML({ ...EMPTY_MESSAGE, html }))).toBe(html)
+	})
+
+	it('parses a whitespace-only HTML body rather than the text body', () => {
+		expect(renderHTML(messageToHTML({ ...EMPTY_MESSAGE, html: ' ', text: 'Plain' }))).toBe(' ')
+	})
+
+	it('holds a text-only body in one pre element with its line endings and spaces', () => {
+		const text = '\r\nLine one\r\n  <b>two</b>\tcell\n\n'
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, text })).toStrictEqual({
+			category: 'document',
+			children: [
+				{
+					category: 'element',
+					name: 'pre',
+					attributes: [],
+					children: [{ category: 'text', value: text }],
+				},
+			],
+		})
+	})
+
+	it('returns an empty document for a message with no body', () => {
+		expect(messageToHTML(EMPTY_MESSAGE)).toStrictEqual({ category: 'document', children: [] })
+	})
+})
+
+describe('scanContentIds', () => {
+	it('reads each img cid id once, in document order', () => {
+		const document = parseDocument(
+			'<img src="cid:b@x"><p><img src="cid:a@x" alt="A"></p><img src="CID:%62@x">',
+		)
+
+		expect([...scanContentIds(document)]).toStrictEqual(['b@x', 'a@x'])
+	})
+
+	it('reads no id from an element other than img', () => {
+		const document = parseDocument(
+			'<video src="cid:v@x"></video><a href="cid:l@x">l</a><input type="image" src="cid:i@x">',
+		)
+
+		expect([...scanContentIds(document)]).toStrictEqual([])
+	})
+
+	it('reads no id from an img without a cid URL', () => {
+		const document = parseDocument(
+			'<img src="https://example.test/a.png"><img><img src=""><img src="logo.png">',
+		)
+
+		expect([...scanContentIds(document)]).toStrictEqual([])
+	})
+
+	it('reads an id under an attribute name in any ASCII case', () => {
+		expect([...scanContentIds(UPPERCASE_SOURCES)]).toStrictEqual(['chart@example.test'])
+	})
+
+	it('returns an empty set for an empty document', () => {
+		expect(scanContentIds({ category: 'document', children: [] }).size).toBe(0)
+	})
+})
+
+describe('rewriteImageSources', () => {
+	const sources: ReadonlyMap<string, string> = new Map([['chart@example.test', CHART_URL]])
+
+	it('gives a resolved img its URL at the position of its src', () => {
+		const document = parseDocument('<img alt="Chart" src="cid:chart%40example.test" width="10">')
+
+		expect(renderHTML(rewriteImageSources(document, sources))).toBe(
+			`<img alt="Chart" src="${CHART_URL}" width="10">`,
+		)
+	})
+
+	it('removes the src of an img whose id has no URL', () => {
+		const document = parseDocument('<img src="cid:missing@example.test" alt="Missing">')
+
+		expect(renderHTML(rewriteImageSources(document, sources))).toBe('<img alt="Missing">')
+	})
+
+	it('removes the src of an img that names no cid URL', () => {
+		const document = parseDocument(
+			`<img src="https://tracker.example.test/p.gif"><img src="${CHART_URL}">`,
+		)
+
+		expect(renderHTML(rewriteImageSources(document, sources))).toBe('<img><img>')
+	})
+
+	it('removes the src of every other element even when its cid id has a URL', () => {
+		const document = parseDocument(
+			'<video src="cid:chart@example.test"></video><input type="image" src="cid:chart@example.test">',
+		)
+
+		expect(renderHTML(rewriteImageSources(document, sources))).toBe(
+			'<video></video><input type="image">',
+		)
+	})
+
+	it('removes a src attribute named in any ASCII case', () => {
+		expect(rewriteImageSources(UPPERCASE_SOURCES, sources).children).toStrictEqual([
+			{
+				category: 'element',
+				name: 'img',
+				attributes: [
+					{ name: 'src', value: CHART_URL },
+					{ name: 'alt', value: 'Chart' },
+				],
+				children: [],
+			},
+			{ category: 'element', name: 'img', attributes: [], children: [] },
+		])
+	})
+
+	it('keeps text and comment nodes', () => {
+		const document = parseDocument('<p>Hi<!-- note --> there</p>')
+
+		expect(renderHTML(rewriteImageSources(document, sources))).toBe('<p>Hi<!-- note --> there</p>')
+	})
+
+	it('removes every src when no id has a URL', () => {
+		const document = parseDocument('<p><img src="cid:chart@example.test" alt="Chart"></p>')
+
+		expect(renderHTML(rewriteImageSources(document, new Map()))).toBe('<p><img alt="Chart"></p>')
+	})
+
+	it('leaves the input document unchanged', () => {
+		const html =
+			'<p><img src="cid:chart@example.test"><img src="https://tracker.example.test/p.gif"></p>'
+		const document = parseDocument(html)
+
+		rewriteImageSources(document, sources)
+
+		expect(renderHTML(document)).toBe(html)
 	})
 })

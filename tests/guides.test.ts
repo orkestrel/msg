@@ -3,7 +3,7 @@
 // package's own, as is the executed section that closes the file.
 
 import type { GuideModule } from '@orkestrel/guide'
-import type { MSGAttachment, MSGBurnerEntry, MSGFieldData } from '@src/core'
+import type { EmailMessage, MSGAttachment, MSGBurnerEntry, MSGFieldData } from '@src/core'
 import { captureError } from '@orkestrel/test'
 import { GuideCommand } from '@orkestrel/guide/server'
 import { readInventory } from '@orkestrel/test/server'
@@ -72,16 +72,22 @@ await new GuideCommand({
 		isEmailMessage,
 		isMSGError,
 		isMSGFile,
+		messageToHTML,
 		MSG,
 		MSG_CATEGORY_ROOT,
 		MSGError,
+		parseContentId,
 		parseMIMEPart,
 		readMicrosoftUUID,
 		readUTF16String,
 		removeComments,
+		renderMessageHTML,
+		renderMessageText,
 		resolveCharset,
 		resolveCodepage,
+		rewriteImageSources,
 		roundUpToMultiple,
+		scanContentIds,
 		scanSeparators,
 		supportsEncoding,
 		toHexLower,
@@ -337,6 +343,58 @@ await new GuideCommand({
 
 			expect(isEmailMessage(projected)).toBe(true)
 			expect(projected.subject).toBe('Hi')
+		})
+
+		it('projects the Compilers fence message to the values its comments claim', () => {
+			const message: EmailMessage = {
+				from: 'Ada <ada@example.test>',
+				to: [],
+				cc: [],
+				subject: 'Logo',
+				date: undefined,
+				text: '',
+				html: '<p>Hi</p><img src="cid:logo%40example.test" alt="Logo"><img src="https://tracker.example.test/p.gif">',
+				attachments: [
+					{
+						name: 'logo.png',
+						mimeType: 'image/png',
+						bytes: new Uint8Array(0),
+						id: 'logo@example.test',
+					},
+				],
+			}
+
+			expect(parseContentId('cid:logo%40example.test')).toBe('logo@example.test')
+			const document = messageToHTML(message)
+			expect([...scanContentIds(document)]).toStrictEqual(['logo@example.test'])
+			expect(
+				rewriteImageSources(
+					document,
+					new Map([['logo@example.test', 'https://cdn.example.test/logo.png']]),
+				).children.slice(1),
+			).toStrictEqual([
+				{
+					category: 'element',
+					name: 'img',
+					attributes: [
+						{ name: 'src', value: 'https://cdn.example.test/logo.png' },
+						{ name: 'alt', value: 'Logo' },
+					],
+					children: [],
+				},
+				{ category: 'element', name: 'img', attributes: [], children: [] },
+			])
+
+			expect(
+				renderMessageHTML(
+					message,
+					(attachment) => `blob:https://app.example.test/${attachment.name}`,
+				),
+			).toBe('<p>Hi</p><img src="blob:https://app.example.test/logo.png" alt="Logo"><img>')
+			expect(renderMessageHTML(message)).toBe('<p>Hi</p><img alt="Logo"><img>')
+			expect(renderMessageText({ ...message, html: '', text: 'Line one\r\nLine two' })).toBe(
+				'Line one\r\nLine two',
+			)
 		})
 
 		it('parses the Parsers fence text into the documented tree', () => {

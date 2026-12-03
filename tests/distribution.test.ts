@@ -27,6 +27,41 @@ describe('installed package consumer', () => {
 		expect(observation.actual).toStrictEqual(observation.expected)
 	})
 
+	it('renders a message through both HTML doors from each installed entry [requires the registry]', (context) => {
+		const stage = DISTRIBUTION_SUITE.read(context)
+		const name = readDistributionManifestName(join(stage.installed, 'package.json'))
+		const driver = join(stage.consumer, 'doors.mjs')
+		writeDistributionFile(
+			driver,
+			`import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+const require = createRequire(import.meta.url)
+const entries = [await import(process.argv[2]), require(process.argv[2])]
+const message = {
+	from: '',
+	to: [],
+	cc: [],
+	subject: '',
+	date: undefined,
+	text: '',
+	html: '<p onclick="x()">Hi</p><img src="cid:%61@x" alt="A"><img src="https://tracker.example.test/p.gif">',
+	attachments: [{ name: 'a.png', mimeType: 'image/png', bytes: new Uint8Array(0), id: 'a@x' }],
+}
+for (const entry of entries) {
+	assert.equal(
+		entry.renderMessageHTML(message, (attachment) => 'blob:https://app.example.test/' + attachment.name),
+		'<p>Hi</p><img src="blob:https://app.example.test/a.png" alt="A"><img>',
+	)
+	assert.equal(entry.renderMessageHTML(message), '<p>Hi</p><img alt="A"><img>')
+	assert.equal(entry.renderMessageText({ ...message, html: '', text: 'a\\r\\nb' }), 'a\\r\\nb')
+}
+`,
+		)
+		const result = runDistributionNode([driver, name], stage.consumer)
+		expect(readDistributionOutput(result)).toBe('')
+		expect(result.status).toBe(0)
+	})
+
 	it('recognizes branded MSG errors across installed module copies [requires the registry]', (context) => {
 		const stage = DISTRIBUTION_SUITE.read(context)
 		const name = readDistributionManifestName(join(stage.installed, 'package.json'))

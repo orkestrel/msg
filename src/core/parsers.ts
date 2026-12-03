@@ -1,8 +1,46 @@
 import type { MIMEPart } from './types.js'
+import { isUTF8 } from '@orkestrel/codec'
 import { isSafeInteger } from '@orkestrel/contract'
+import { lowercaseASCII, sanitizeURL } from '@orkestrel/html'
 import { MSGError } from './errors.js'
 import { MIME_ENCLOSED_TYPES, MIME_MAX_DEPTH } from './constants.js'
-import { decodeMIMEEncoding, decodeText, extractMIMEHeaders, inferCharset } from './helpers.js'
+import {
+	decodeMIMEEncoding,
+	decodePercentEncoding,
+	decodeText,
+	extractMIMEHeaders,
+	inferCharset,
+} from './helpers.js'
+
+// === Content-ID Parsers
+
+/**
+ * Parses the `Content-ID` a `cid:` URL names (RFC 2392), answering `undefined` for any other
+ * value.
+ *
+ * @remarks
+ * The value passes through `sanitizeURL` from `@orkestrel/html` with `cid` as the one allowed
+ * scheme, which decodes character references and strips whitespace and control characters, so
+ * `c&#105;d:` and ` cid:` read as `cid:`. The scheme matches in any ASCII case. The text after
+ * `cid:` is percent-decoded through {@link decodePercentEncoding} and its bytes decode as UTF-8.
+ * A relative URL, another scheme, an empty id, and an id whose bytes are not strict UTF-8 answer
+ * `undefined`.
+ *
+ * @param value - A URL, such as an `img` element's `src` value
+ * @returns The id, compared exactly against `EmailAttachment.id`, or `undefined`
+ *
+ * @example
+ * ```ts
+ * parseContentId('cid:logo%40example.test') // 'logo@example.test'
+ * parseContentId('https://example.test/logo.png') // undefined
+ * ```
+ */
+export function parseContentId(value: string): string | undefined {
+	const url = sanitizeURL(value, ['cid'])
+	if (lowercaseASCII(url.slice(0, 4)) !== 'cid:' || url.length === 4) return undefined
+	const bytes = decodePercentEncoding(url.slice(4))
+	return isUTF8(bytes) ? decodeText(bytes, 'utf-8') : undefined
+}
 
 // === MIME Parsers
 

@@ -356,6 +356,22 @@ export interface EmailAttachment {
 }
 
 /**
+ * Resolves an attachment an HTML body references through a `cid:` URL to the URL its image
+ * reads, or to `undefined` to leave the image without a source.
+ *
+ * @remarks
+ * `renderMessageHTML` calls the handler once for each referenced id that an attachment's `id`
+ * matches, before the sanitize floor runs, so a returned URL still passes that floor: an
+ * `http`, `https`, `mailto`, `tel`, or `blob` URL, or a relative one, survives, and a `data:`
+ * or `javascript:` URL leaves the image without `src`. An error the handler throws reaches the
+ * caller unchanged.
+ *
+ * @param attachment - The attachment whose `id` the body references
+ * @returns The URL the image reads, or `undefined` for no source
+ */
+export type EmailSourceHandler = (attachment: EmailAttachment) => string | undefined
+
+/**
  * Represents a structured email message extracted from a parsed file.
  *
  * @remarks
