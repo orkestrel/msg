@@ -183,6 +183,10 @@ None recorded.
   - The falsify round examines the `html` of the message `msgInMsg.msg` embeds, which reads as text rather than markup.
 - The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U4 and the html 0.0.21 release, and U7 reads the build after U9.
 - Ruling on order, 2026-12-03, at the user's direction to remove idle time: U9 starts before html publishes, on the html 0.0.21 candidate packed from html 97d391a (`/home/user/html/tmp/packs/orkestrel-html-0.0.21.tgz`) and installed with `npm install --no-save`, which nests html 0.0.20 under `@orkestrel/markdown` and `@orkestrel/template` and leaves `package.json` and the lockfile unchanged. U9 writes the `dependencies` entry; U9-0 shrinks to the publish install that writes the lockfile, followed by the gates. U8 follows U9 without waiting on the publish, and the candidate is repacked and reinstalled when html U8 merges. U9 dispatched from `tmp/units/u9-html-brief.md` in a worktree on fbd192a.
+- Accepted: U9 (bf0e8e7, from worktree commit f8a85f5 on 3ac5d78; journals `tmp/lane/mu9-wt/`). `renderMessageHTML` rewrites each `cid:` image source to the URL the caller's `EmailSourceHandler` answers for its attachment, then sanitizes under `SAFE_ATTRIBUTES` plus `src` and `SAFE_URL_SCHEMES` plus `blob`; `renderMessageText` renders the sanitized document's text; `tests/fixtures/related.eml` drives a `multipart/related` message end to end. 24 `mutate.js` probes each fail a test.
+  - Ruling on the import cycle U9 adds, `helpers.ts` importing `parseContentId` from `parsers.ts`, which imports `helpers.ts`: it stands. `.claude/rules/architecture.md` § Kind purity keeps the leaf pair class-free, and `parsers.ts` imports no implementation class; veneer's `src/browser/helpers.ts` and `src/browser/parsers.ts` ship the same cycle. `parseContentId` is a `parse*` coercion returning `string | undefined`, so it stays in `parsers.ts`.
+  - Gates on bf0e8e7 in the clean clone `tmp/mg`, on the html candidate: `format:check`, `lint:check`, `check`, `build`, `test:src` (615), `test:setup` (64), `test:tree` (5), `test:guides`, `test:policy` (188, 1 skipped), and `test:config` (667, 16 skipped) exit 0 (`tmp/lane/mg9.journal`). `test:distribution` waits for the html 0.0.21 publish.
+- Accepted: U7, read by the Orchestrator on bf0e8e7 in `tmp/mg` (`tmp/probes/u7.ts`, `tmp/lane/mu7.journal`). Each path grows within its bar of linear from N to 4N, the bar 4 × (1 + the identical-side spread): `.eml` parse 3.360 (bar 4.154), `.msg` parse 2.204 (bar 4.107), and `.msg` burn 3.905 (bar 4.346) at N = 1000000 over 9 interleaved fresh processes; `renderMessageHTML` 4.289 (bar 5.458) at 200 rows over 15 rounds, where the quadratic control reads 24.107.
 
 ## Sequence
 
@@ -193,4 +197,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, and U5 are accepted (§ State). Next action: integrate U9 on the html candidate, then U7 and U8; the publish install (U9-0) and the gates follow html 0.0.21 and codec 0.0.15.
+Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, and U7 are accepted (§ State). Next action: U8, then the falsify round; the publish install (U9-0) and the release chain follow html 0.0.21.
