@@ -480,11 +480,11 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  * children. A `text/plain` or `text/html` part, or a part with no type, whose disposition is not
  * `attachment` is body text, decoded in its `charset`; the texts of one type join in order. Every
  * other part is one attachment carrying its transfer-decoded bytes, its lowercase type, and `id`
- * when it carries a `Content-ID`, without its comments, angle brackets, and surrounding whitespace. A part
- * {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never descends into it,
- * because its parts belong to the enclosed message. An attachment's name is the `filename`
- * parameter, else the `name` parameter, else, for an enclosed message with a subject, that
- * decoded subject with `.eml` appended, else {@link FALLBACK_ATTACHMENT_NAME}.
+ * when it carries a `Content-ID`, without its comments, angle brackets, and surrounding
+ * whitespace. A part {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never
+ * descends into it, because its parts belong to the enclosed message. An attachment's name is the
+ * `filename` parameter, else the `name` parameter, else, for an enclosed message with a subject,
+ * that decoded subject with `.eml` appended, else {@link FALLBACK_ATTACHMENT_NAME}.
  *
  * @param part - Root MIMEPart from parseMIMEPart
  * @returns Structured EmailMessage

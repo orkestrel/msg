@@ -352,8 +352,9 @@ export interface MIMEPart {
  * - `name` — attachment file name
  * - `mimeType` — MIME content type
  * - `bytes` — raw binary content, whose `length` is the attachment's byte size
- * - `id` — the `Content-ID` without its comments and angle brackets, or `PidTagAttachContentId`
- *   without its angle brackets, when the source names one
+ * - `id` — the `Content-ID` without its comments, angle brackets, and surrounding whitespace, or
+ *   `PidTagAttachContentId` without its angle brackets and surrounding whitespace, when the source
+ *   names one
  */
 export interface EmailAttachment {
 	readonly name: string
