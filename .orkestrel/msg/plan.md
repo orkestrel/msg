@@ -27,29 +27,70 @@ Make `@orkestrel/msg` parse real-world `.eml` and `.msg` mail correctly and comp
 
 ## Claims
 
-The row set is fixed at the design reconciliation (step 3 of `orkestrel-harden` § Execute the workflow). Each candidate row cites its evidence in the design evidence the round reads; the reconciliation marks each row implement, repair, retain, or exclude.
+The row set is fixed at the design reconciliation (2026-12-03, lanes `design-subjective` and `design-objective`, reports reconciled against the readings in `tmp/units/design-evidence.md` § Design-question readings). Each row names its ruling and the unit that carries it.
 
-| Row | Capability | Evidence |
-| --- | ---------- | -------- |
-| R1 | `.eml` byte fidelity: 8bit and binary parts keep their exact bytes, and each text part decodes in its declared charset | D1, D2 |
-| R2 | Charset coverage: every charset label the host decodes, WHATWG-conformant lossy UTF-8 | D7, D9 |
-| R3 | MIME parameters: quoted values, RFC 2231 extended and continued values, RFC 2047 words in a value | D3, D4 |
-| R4 | Address lists: RFC 5322 lists with quoted display names, groups, and comments | D6 |
-| R5 | Enclosed messages: `message/rfc822` parts and embedded `.msg` attachments reachable from the result | D5 |
-| R6 | Inline parts: a part with a `Content-ID` or an inline disposition and no name, and hidden `.msg` attachments | D8 |
-| R7 | `.msg` HTML body: PidTagHtml decoded, and HTML recovered from PidTagRtfCompressed when no HTML property exists | fixture readings |
-| R8 | `.msg` codepage: `PT_STRING8` values decode in the message's codepage when no `encoding` option is given | fixture readings |
-| R9 | `.eml` cost: linear in input size at a host-native constant | cost probe |
-| R10 | `.msg` cost: string, sector-chain, and table reads at the input limit | cost probe |
-| R11 | Codec reuse: each local coding replaced by `@orkestrel/codec` or a host decoder where semantics match, each kept variant's difference proven | `guides/codec.md` |
-| R12 | Burn at FAT and DIFAT boundaries: a burned file re-parses to the same fields at each allocation boundary | `burnCFB` source |
+| Row | Capability | Ruling | Unit | Evidence |
+| --- | ---------- | ------ | ---- | -------- |
+| R1 | `.eml` byte fidelity: 8bit and binary parts keep their exact bytes, and each text part decodes in its declared charset | repair | U1 | D1, D2 |
+| R2 | Charset coverage: every charset label the host decodes, WHATWG-conformant lossy UTF-8 | repair | U1 | D7, D9 |
+| R3 | MIME parameters: quoted values, RFC 2231 extended and continued values, RFC 2047 words in a value | repair, continuations in | U2 | D3, D4 |
+| R4 | Address lists: RFC 5322 lists with quoted display names, groups, and comments | repair, groups in | U2 | D6 |
+| R5 | Enclosed messages: `message/rfc822` parts and embedded `.msg` attachments reachable from the result | implement | U3, U4 | D5 |
+| R6 | Inline parts: a part with a `Content-ID` or an inline disposition and no name, and hidden `.msg` attachments | implement | U3, U4 | D8 |
+| R7 | `.msg` HTML body: PidTagHtml decoded, and HTML recovered from PidTagRtfCompressed when no HTML property exists | implement, RTF arm in | U4, U5 | Q2: every fixture's RTF carries `\fromhtml1` |
+| R8 | `.msg` codepage: `PT_STRING8` values decode in the message's codepage when no `encoding` option is given | implement | U4 | fixture readings, Q7 |
+| R9 | `.eml` cost: linear in input size at a host-native constant | repair | U1, U2 | cost probe |
+| R10 | `.msg` cost: string, sector-chain, and table reads at the input limit | repair | U1, U4 | cost probe, Q3 |
+| R11 | Codec reuse: each local coding replaced by `@orkestrel/codec` or a host decoder where semantics match, each kept variant's difference proven | repair | U1 | `guides/codec.md`, Q9, base64 reading |
+| R12 | Burn at FAT and DIFAT boundaries: a burned file re-parses to the same fields at each allocation boundary | repair: the existing test cannot fail | U6 | `burnCFB` source |
+| R13 | A header without parameters keeps its whole value: `Subject: Minutes; draft two` reads `Minutes; draft two` (F1) | repair | U2 | questions2 probe |
+| R14 | Named properties: the string-or-numeric kind reads from the kind bit, so an odd numeric id such as `appointmentStart` (0x820D) resolves (D10); a file-supplied name never keys a field (F2: a name `attachments` throws a raw `TypeError`) | repair | U4 | questions2 probe, MS-OXMSG § 2.2.3.1.2 |
+| R15 | `parseMIMEPart` refuses a `depth` that is not a non-negative safe integer with `MSGError` `RANGE` (F5) | repair | U1 | source reading |
+| R16 | Test placement: each test file mirrors its source file, with no duplicate case | repair | U0 | discovery census |
+| R17 | Guide truth: no false sentence in `guides/msg.md`, the README, or a TSDoc block (F4) | repair | U8 | source reading |
+
+### Design rulings
+
+- **Host decoder.** The host `TextDecoder` is acceptable in `core`: codec already constructs one when it is imported, and the core project's type library declares it. `decodeText(bytes, label)` returns `undefined` when the host refuses the label. A MIME part or header block with no charset, or with a refused one, decodes as strict UTF-8 when `isUTF8` holds and as `windows-1252` otherwise. `MSGOptions.encoding` names any WHATWG label, and a refused label raises `MSGError` `UNSUPPORTED` at construction.
+- **WHATWG labels.** `iso-8859-1`, `latin1`, and `us-ascii` decode as `windows-1252`, per the Encoding Standard.
+- **Bodies.** `MIMEPart.body` is a view over the bytes `parseMIMEPart` received, for every part, multipart containers included. `EmailAttachment.bytes` is a copy, so no result aliases the caller's input.
+- **Line endings.** Text keeps the line endings the source carries; the release bar forbids altering a character.
+- **Base64.** `decodeMIMEBase64` stays local: RFC 2045 § 6.8 requires ignoring characters outside the alphabet, which codec's strict `decodeBase64` refuses. It strips them, cuts at the first `=`, drops a one-character tail, and decodes through the host `atob`. Codec `decodeBase64` reads 327.5 ms for 4 MB against 8.8 ms for `atob` with a counted loop (2026-12-03, Node 22.23.4).
+- **Enclosed messages.** `chain.messages` holds the root message, then each enclosed message depth-first in document order. The enclosing part stays in `attachments` with its bytes: the transfer-decoded part for `.eml`, the burned standalone file for `.msg`.
+- **Addresses.** `to` and `cc` stay strings in the `formatEmailAddress` shape; several `From` mailboxes join with `, `.
+- **Codepages.** `PT_STRING8` values decode in `options.encoding`, else the label `resolveCodepage` gives for `messageCodepage`, else `windows-1252`. `internetCodepage` decodes the binary PidTagHtml body only.
+- **Names.** `parseMIMEHeaders` becomes `extractMIMEHeaders`, because a `parse*` name promises `T | undefined`. `parseMIMEPart` keeps its name: parser recursion stays in `parsers.ts` under `parse*`. `decodeForgivingBase64` becomes `decodeMIMEBase64`. No added name collides with a fleet guide.
+
+### Contract
+
+- **Removed:** `MSGEncoding`, `decodeForgivingBase64`, `encodeLossyUTF8`, `decodeLossyUTF8`, `decodeLossyWindows1252`, `resolveEncoding`, `parseMIMEHeaders`, `UTF8_SEQUENCE_MINIMUM`, `WINDOWS_1252_HIGH`.
+- **Changed:** `MSGOptions.encoding?: string`; `MIMEPart.body` and `MIMEPart.parts` documentation; `EmailChain.messages` documentation; `decodeText(bytes: Uint8Array, label: string): string | undefined`; `decodeMIMEEncoding(body: Uint8Array, encoding: string): Uint8Array`; `decodeMIMEText(body: Uint8Array, encoding: string, charset: string | undefined): string`; `parseMIMEPart(bytes: Uint8Array, depth?: number): MIMEPart`; `FALLBACK_CHARSET` becomes `'windows-1252'`, the label a non-UTF-8 byte run decodes in.
+- **Added:** `EmailAttachment.id?: string` (the `Content-ID` without angle brackets, or PidTagAttachContentId); helpers `supportsEncoding`, `inferCharset`, `decodeMIMEBase64`, `decodeQuotedPrintable`, `decodePercentEncoding`, `scanSeparators`, `extractMIMEHeader`, `extractMIMEHeaders`, `extractAddresses`, `resolveCodepage`, `decompressRTF`, `extractRTFHTML`; shaper `collectMessages`; constants `MIME_PARAMETER_HEADERS`, `MIME_ENCLOSED_TYPES`, `MSG_CODEPAGES`, `RTF_DICTIONARY`, `RTF_CRC_TABLE`, `RTF_COMPRESSED_MAGIC`, `RTF_UNCOMPRESSED_MAGIC`.
+
+### Units
+
+| Unit | Rows | Role | Owns | After | Estimate (lane hours) |
+| ---- | ---- | ---- | ---- | ----- | --------------------- |
+| U0 | R16 | `builder` | `tests/src/core/*.test.ts` placement and the setup describes; no source | none | 1 |
+| U1 | R1, R2, R9 parser, R10 `readUTF16String`, R11, R15 | `opus`, objective lane | `types.ts`; `helpers.ts` codings and `readUTF16String`; `parsers.ts`; `constants.ts` removals; `validators.ts`; the `MSG.ts` `.eml` branch, the `encoding` check, and the `#decodeValue` label; `shapers.ts` `extractMessage` byte adaptation; the tests and setup files these make false | U0 | 8 |
+| U6 | R12 | `builder` | the boundary block in `tests/src/core/shapers.test.ts`; `burnCFB` only on a red row | U0 | 2 |
+| U2 | R3, R4, R9 headers, R13 | `opus`, objective lane | `helpers.ts` header, parameter, address, and encoded-word region; `constants.ts` `MIME_PARAMETER_HEADERS`; the `from`, `to`, and `cc` lines of `extractMessage` | U1 | 4 |
+| U4 | R5, R6, R8, R10, R14 (`.msg`), R7 PidTagHtml | `opus`, objective lane | `MSG.ts` apart from the `.eml` branch; `shapers.ts` `extractMessageFromMSG` apart from its `html` line | U1 | 6 |
+| U5 | R7 RTF | `opus` | `helpers.ts` RTF and codepage region; `constants.ts` `MSG_CODEPAGES` and `RTF_*`; `tests/fixtures/matrices/rtf.md`; the `html` line of `extractMessageFromMSG` | U1 | 8 |
+| U3 | R5, R6 (`.eml`) | `opus` | `parsers.ts` enclosed branch; `constants.ts` `MIME_ENCLOSED_TYPES`; `shapers.ts` `extractMessage` part walk and `collectMessages`; the `MSG.ts` `.eml` chain line | U2 | 3 |
+| U7 | R9, R10 bar | `verifier` | `tmp/` only | U1 to U6 | 1 |
+| U8 | R17 | `opus`, subjective lane | `guides/msg.md`, `README.md`, TSDoc on changed declarations, `tests/guides.test.ts` | U7 | 2 |
+
+U2, U4, and U5 run in parallel in separate worktrees after U1 merges; each writer owns the declarations its row names in a shared file. Every unit proves each defect red on d4b691f and green on its result, runs format, lint, typecheck, and its project's tests on the touched scope, and probes each load-bearing line with `mutate.ts`.
 
 ## Performance bar
 
 The bar reads the cost probe's 4000000-byte input (5874266 `.eml` bytes) in an interleaved comparison with identical-side calibration (`orkestrel-harden` § Scripts, `interleave.ts`).
 
 - `.eml` parse: at least 10 times faster than d4b691f. Reason: at the measured 4 MB/s, a 25 MB message, the common provider limit, takes about 6 seconds and about 2 GB of heap.
-- `.msg` parse, burn, and the four fixtures: no slower than d4b691f beyond the calibrated identical-side spread.
+- `.msg` parse and burn: no slower than d4b691f beyond the calibrated identical-side spread. The synthetic `.msg` carries no RTF and no embedded message, so both sides do the same work.
+- The four fixtures: the candidate gains HTML recovery from RTF and enclosed-message extraction, which d4b691f skips. The reading reports the cost each added capability adds, timed alone on the candidate; the fixtures time less those costs is no slower than d4b691f beyond the calibrated spread.
+- Each probe takes its own identical-side calibration. The `.eml` calibration reads 2.56% (`tmp/units/aa-eml.txt`, 6 rounds, 2026-12-03).
 
 ## Release bar
 
@@ -70,7 +111,17 @@ Every other finding enters § Deferrals.
 
 ## Deferrals
 
-None recorded.
+| Deferral | Reopen trigger |
+| -------- | -------------- |
+| A structured `EmailAddress` type with a bare address member | a consumer needs the bare address |
+| An `inline` member for `Content-Disposition: inline` and the `.msg` hidden flag | a consumer needs that fact beyond `id` |
+| A link from an attachment to the enclosed message it carries | a consumer needs the message tree rather than the chain |
+| `bcc` on `EmailMessage`, and RFC 3676 `format=flowed` | a consumer asks for it |
+| Converting `\fromtext` RTF to HTML | excluded: it is rendering |
+| A multipart part without a `boundary` parameter stays one leaf | a real file that carries one |
+| The mbox `From ` line | an mbox consumer |
+| A browser test project for `core` | the package adds one |
+| Codec `decodeBase64` reads 12 MB/s (327.5 ms for 4 MB) and walks with `Array.from(...).keys()` | the user rules a codec visit |
 
 ## Open decisions
 
@@ -79,6 +130,8 @@ None recorded.
 ## State
 
 - d4b691f adopts scaffold 0.0.154 and test 0.0.54; the release chain passes in a fresh clone of d4b691f.
+- 57ae8b1 opens the campaign. The design round ran 2026-12-03 and is reconciled in § Claims.
+- Census baseline on d4b691f: `discovery.js --cases` reads 18 duplicate and 25 orphan rows over `tests/`.
 
 ## Sequence
 
@@ -89,4 +142,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Next action: dispatch the design round.
+Step 1 is done. Next action: dispatch U0, then U1 and U6.
