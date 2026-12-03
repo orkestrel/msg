@@ -115,6 +115,8 @@ The user asked on 2026-12-03 for msg to work with `@orkestrel/html` the way `@or
 
 ## Performance bar
 
+Ruling 2026-12-03, at the user's direction: comparison runs against d4b691f stop. The readings U1 to U4 recorded in § State stand. U7 reads the latest build against itself: each path the following bar names grows within its spread of linear from N to 4N, and the HTML layer U9 adds reads linear the same way. The following text records the bar U1 to U4 met.
+
 The bar reads the cost probe's 4000000-byte input (5874266 `.eml` bytes) in an interleaved comparison with identical-side calibration (`orkestrel-harden` § Scripts, `interleave.ts`).
 
 - `.eml` parse: at least 10 times faster than d4b691f. Reason: at the measured 4 MB/s, a 25 MB message, the common provider limit, takes about 6 seconds and about 2 GB of heap.
