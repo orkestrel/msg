@@ -14,3 +14,4 @@
 | 2026-12-03 | U2: R3, R4, R9 headers, R13 | opus, Claude Opus 5.5, objective lane | 263fbe7 |
 | 2026-12-03 | Reconciliation: H1 to H8 ruled, U9-0 and U9 added, R18 host floor found, three html defects routed to the html campaign | Orchestrator, Claude Opus 5.5 | `tmp/probes/html-layer.ts`, this plan |
 | 2026-12-03 | U3: R5 and R6 for `.eml`, enclosed messages and inline parts | opus, Claude Opus 5.5, objective lane | 89eee88 |
+| 2026-12-03 | HTML layer follows html's design rulings: `title`, `head`, the depth prune, and the renamed exports | Orchestrator, Claude Opus 5.5 | html ea2b817, this plan |
