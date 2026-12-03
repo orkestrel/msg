@@ -75,13 +75,13 @@ The row set is fixed at the design reconciliation (2026-12-03, lanes `design-sub
 | U1 | R1, R2, R9 parser, R10 `readUTF16String`, R11, R15 | `opus`, objective lane | `types.ts`; `helpers.ts` codings and `readUTF16String`; `parsers.ts`; `constants.ts` removals; `validators.ts`; the `MSG.ts` `.eml` branch, the `encoding` check, and the `#decodeValue` label; `shapers.ts` `extractMessage` byte adaptation; the tests and setup files these make false | U0 | 8 |
 | U6 | R12 | `builder` | the boundary block in `tests/src/core/shapers.test.ts`; `burnCFB` only on a red row | U0 | 2 |
 | U2 | R3, R4, R9 headers, R13 | `opus`, objective lane | `helpers.ts` header, parameter, address, and encoded-word region; `constants.ts` `MIME_PARAMETER_HEADERS`; the `from`, `to`, and `cc` lines of `extractMessage` | U1 | 4 |
-| U4 | R5, R6, R8, R10, R14 (`.msg`), R7 PidTagHtml | `opus`, objective lane | `MSG.ts` apart from the `.eml` branch; `shapers.ts` `extractMessageFromMSG` apart from its `html` line | U1 | 6 |
-| U5 | R7 RTF | `opus` | `helpers.ts` RTF and codepage region; `constants.ts` `MSG_CODEPAGES` and `RTF_*`; `tests/fixtures/matrices/rtf.md`; the `html` line of `extractMessageFromMSG` | U1 | 8 |
+| U5 | R7 (PidTagHtml and RTF) | `opus`, objective lane | `helpers.ts` RTF and codepage region (`resolveCodepage`, `decompressRTF`, `extractRTFHTML`); `constants.ts` `MSG_CODEPAGES` and `RTF_*`; `tests/fixtures/matrices/rtf.md` and its catalog; the `html` line of `extractMessageFromMSG` | U1 | 8 |
+| U4 | R5, R6, R8, R10, R14 (`.msg`) | `opus`, objective lane | `MSG.ts` apart from the `.eml` branch; `shapers.ts` `extractMessageFromMSG` apart from its `html` line | U5 | 6 |
 | U3 | R5, R6 (`.eml`) | `opus` | `parsers.ts` enclosed branch; `constants.ts` `MIME_ENCLOSED_TYPES`; `shapers.ts` `extractMessage` part walk and `collectMessages`; the `MSG.ts` `.eml` chain line | U2 | 3 |
 | U7 | R9, R10 bar | `verifier` | `tmp/` only | U1 to U6 | 1 |
 | U8 | R17 | `opus`, subjective lane | `guides/msg.md`, `README.md`, TSDoc on changed declarations, `tests/guides.test.ts` | U7 | 2 |
 
-U2, U4, and U5 run in parallel in separate worktrees after U1 merges; each writer owns the declarations its row names in a shared file. Every unit proves each defect red on d4b691f and green on its result, runs format, lint, typecheck, and its project's tests on the touched scope, and probes each load-bearing line with `mutate.ts`.
+U2 and U5 run in parallel in separate worktrees after U1 merges, then U3 and U4 after U2 and U5 merge, because U4 reads `resolveCodepage` from U5 and U3 extends U2's `extractMessage`; each writer owns the declarations its row names in a shared file. Every unit proves each defect red on d4b691f and green on its result, runs format, lint, typecheck, and its project's tests on the touched scope, and probes each load-bearing line with `mutate.ts`.
 
 ## Performance bar
 
@@ -142,4 +142,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. Next action: dispatch U0, then U1 and U6.
+Step 1 is done. U0 (50c4d5c) and U6 (faf70ef) are accepted. Next action: accept U1, then dispatch U2 and U5.
