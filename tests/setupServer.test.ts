@@ -57,7 +57,7 @@ import {
 	collectRTFCases,
 	computeRTFCRC,
 	frameCompressedRTF,
-	locateLink,
+	locateFATEntry,
 	moveStreamTail,
 	readFixture,
 } from './setupServer.js'
@@ -547,13 +547,13 @@ describe('buildChainFile', () => {
 	})
 })
 
-describe('locateLink', () => {
+describe('locateFATEntry', () => {
 	it('returns the offset of the FAT entry in the FAT sector the header lists for the sector', () => {
 		const bytes = buildChainFile([])
 		const second = patchBytes(bytes, [[0x50, 1]])
 
-		expect([0, 1, 127].map((sector) => locateLink(bytes, sector))).toEqual([512, 516, 1020])
-		expect([128, 129].map((sector) => locateLink(second, sector))).toEqual([1024, 1028])
+		expect([0, 1, 127].map((sector) => locateFATEntry(bytes, sector))).toEqual([512, 516, 1020])
+		expect([128, 129].map((sector) => locateFATEntry(second, sector))).toEqual([1024, 1028])
 	})
 })
 

@@ -1257,7 +1257,7 @@ export function buildChainFile(links: ReadonlyArray<readonly [number, number]>):
  * Returns the byte offset of the FAT entry that holds the next link of `sector`, in a compound
  * file with 512-byte sectors whose header lists the FAT sector that holds that entry.
  */
-export function locateLink(bytes: Uint8Array, sector: number): number {
+export function locateFATEntry(bytes: Uint8Array, sector: number): number {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 	const perSector = MSG_SECTOR_SIZE / 4
 	const fat = view.getInt32(MSG_HEADER_BAT_START_OFFSET + 4 * Math.floor(sector / perSector), true)
@@ -1291,10 +1291,10 @@ export function moveStreamTail(bytes: Uint8Array, name: string): Uint8Array {
 	const size = view.getUint32(entry + MSG_PROP_SIZE_OFFSET, true)
 	const count = Math.ceil(size / MSG_SECTOR_SIZE)
 	const penultimate = Array.from({ length: count - 2 }).reduce<number>(
-		(sector) => view.getInt32(locateLink(bytes, sector), true),
+		(sector) => view.getInt32(locateFATEntry(bytes, sector), true),
 		view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true),
 	)
-	const slot = locateLink(bytes, penultimate)
+	const slot = locateFATEntry(bytes, penultimate)
 	const source = (view.getInt32(slot, true) + 1) * MSG_SECTOR_SIZE
 	const appended = bytes.length / MSG_SECTOR_SIZE - 1
 	const linked = patchBytes(
