@@ -53,6 +53,7 @@ import {
 	encodeFixedValue,
 	encodeNameString,
 	encodeUnicodeValue,
+	moveStreamTail,
 	readFixture,
 } from '../../setupServer.js'
 
@@ -1235,6 +1236,117 @@ describe('MSG — sector ownership', () => {
 	})
 })
 
+// test.msg's attachment data stream holds 122,784 bytes, so its last link needs 416 bytes of sector 279
+describe('MSG — the bytes each claimed link needs', () => {
+	it.each([
+		['none of the bytes', 416],
+		['all but one of the bytes', 1],
+	])(
+		'throws MSGError MALFORMED at construction for a stream whose last link names a sector the file holds %s of',
+		(_, short) => {
+			const bytes = readFixture('test.msg')
+			const moved = moveStreamTail(bytes, '__substg1.0_37010102')
+
+			const thrown = captureError(() => new MSG(moved.subarray(0, moved.length - short)))
+			expect(moved.length - bytes.length).toBe(416)
+			expect(
+				isMSGError(thrown) ? [thrown.code, thrown.context?.sector, thrown.context?.link] : thrown,
+			).toEqual(['MALFORMED', 279, 239])
+		},
+	)
+
+	it('throws MSGError MALFORMED at construction naming the root for a file cut one byte short of the mini-stream container its size needs', () => {
+		const bytes = readFixture('test.msg')
+		const view = new DataView(bytes.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const size = view.getUint32(root + MSG_PROP_SIZE_OFFSET, true)
+		// the last sector of test.msg holds the last link of the root's mini-stream container
+		const end = bytes.length - MSG_SECTOR_SIZE + (size % MSG_SECTOR_SIZE)
+
+		const thrown = captureError(() => new MSG(bytes.subarray(0, end - 1)))
+		expect(size % MSG_SECTOR_SIZE).toBe(256)
+		expect(
+			isMSGError(thrown) ? [thrown.code, thrown.context?.index, thrown.context?.link] : thrown,
+		).toEqual(['MALFORMED', 0, Math.ceil(size / MSG_SECTOR_SIZE) - 1])
+	})
+
+	it('parses files cut inside their last sector after the last byte each stream needs to the fields, attachment, and burn of the intact file', () => {
+		const bytes = readFixture('test.msg')
+		const view = new DataView(bytes.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const end =
+			bytes.length -
+			MSG_SECTOR_SIZE +
+			(view.getUint32(root + MSG_PROP_SIZE_OFFSET, true) % MSG_SECTOR_SIZE)
+		const intact = new MSG(bytes)
+		const expected = {
+			success: true,
+			value: [intact.fields, intact.chain, intact.attachment(0), intact.burn()],
+		}
+
+		const readings = [moveStreamTail(bytes, '__substg1.0_37010102'), bytes.subarray(0, end)].map(
+			(input) =>
+				attempt(() => {
+					const parsed = new MSG(input)
+					return [parsed.fields, parsed.chain, parsed.attachment(0), parsed.burn()]
+				}),
+		)
+		expect(readings).toEqual([expected, expected])
+	})
+
+	it.each([
+		['inside the container sector, past the root entry size', 2],
+		['in a container sector past the root entry chain', 8],
+	])(
+		'throws MSGError MALFORMED at construction for a mini stream whose link lies %s',
+		(_, sector) => {
+			const bytes = buildMessageFile({
+				streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('A')]],
+			})
+			const copy = new Uint8Array(bytes)
+			const view = new DataView(copy.buffer)
+			const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+			const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_0037001E', 'utf16le'))
+			view.setInt32(entry + MSG_PROP_START_BLOCK_OFFSET, sector, true)
+
+			const thrown = captureError(() => new MSG(copy))
+			expect(view.getUint32(root + MSG_PROP_SIZE_OFFSET, true)).toBe(128)
+			expect(
+				isMSGError(thrown) ? [thrown.code, thrown.context?.sector, thrown.context?.mini] : thrown,
+			).toEqual(['MALFORMED', sector, true])
+		},
+	)
+
+	// 8424 is the furthest byte the mini links of test.msg need, short of its 8448-byte root size
+	it('parses a file whose root entry size ends at the furthest byte its mini links need to the fields of the intact file', () => {
+		const bytes = readFixture('test.msg')
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const size = view.getUint32(root + MSG_PROP_SIZE_OFFSET, true)
+		view.setUint32(root + MSG_PROP_SIZE_OFFSET, 8424, true)
+
+		expect(size).toBe(8448)
+		expect(attempt(() => new MSG(copy).fields)).toEqual({
+			success: true,
+			value: new MSG(bytes).fields,
+		})
+	})
+
+	it('throws MSGError MALFORMED at construction for a root entry size one byte short of the furthest byte its mini links need', () => {
+		const copy = readFixture('test.msg')
+		const view = new DataView(copy.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		view.setUint32(root + MSG_PROP_SIZE_OFFSET, 8423, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.mini] : thrown).toEqual([
+			'MALFORMED',
+			true,
+		])
+	})
+})
+
 // `Archive` and `Mirror` are storages under the root; a test rewrites a child pointer to share one tree
 describe('MSG — a directory tree that reaches an entry twice', () => {
 	it('throws MSGError CYCLE naming the shared entry for storages whose child pointers name one tree of zero-length streams', () => {
@@ -1705,6 +1817,22 @@ describe('MSG — an input buffer resized after construction', () => {
 
 		expect(attached.length).toBeGreaterThan(0)
 		expect([msg.attachment(0).bytes, msg.burn()]).toEqual([attached, burned])
+	})
+})
+
+describe('MSG — an input overwritten after construction', () => {
+	it('throws MSGError MALFORMED from attachment(0) and burn() after an overwrite makes a chain name a sector the file does not hold', () => {
+		const input = readFixture('test.msg')
+		const msg = new MSG(input)
+		const returned = [attempt(() => msg.attachment(0)), attempt(() => msg.burn())]
+		input.set(moveStreamTail(input, '__substg1.0_37010102').subarray(0, input.length))
+		const attached = captureError(() => msg.attachment(0))
+		const burned = captureError(() => msg.burn())
+
+		expect(returned.map((result) => result.success)).toEqual([true, true])
+		expect([attached, burned].map((thrown) => (isMSGError(thrown) ? thrown.code : thrown))).toEqual(
+			['MALFORMED', 'MALFORMED'],
+		)
 	})
 })
 

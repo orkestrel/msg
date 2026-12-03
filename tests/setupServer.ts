@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isSuccess } from '@orkestrel/contract'
-import { captureError, resolveRoot } from '@orkestrel/test'
+import { captureError, requireValue, resolveRoot } from '@orkestrel/test'
 import {
 	FALLBACK_ATTACHMENT_NAME,
 	MIME_MAX_DEPTH,
@@ -27,6 +27,7 @@ import {
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_NEXT_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
+	MSG_PROP_START_BLOCK_OFFSET,
 	MSG_S_BIG_BLOCK_MARK,
 	MSG_SECTOR_SIZE,
 	RTF_COMPRESSED_MAGIC,
@@ -1250,6 +1251,60 @@ export function buildChainFile(links: ReadonlyArray<readonly [number, number]>):
 	view.setInt32(MSG_HEADER_BAT_START_OFFSET, 0, true)
 	for (const [sector, next] of links) view.setInt32(MSG_SECTOR_SIZE + 4 * sector, next, true)
 	return bytes
+}
+
+/**
+ * Returns the byte offset of the FAT entry that holds the next link of `sector`, in a compound
+ * file with 512-byte sectors whose header lists the FAT sector that holds that entry.
+ */
+export function locateLink(bytes: Uint8Array, sector: number): number {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const perSector = MSG_SECTOR_SIZE / 4
+	const fat = view.getInt32(MSG_HEADER_BAT_START_OFFSET + 4 * Math.floor(sector / perSector), true)
+	return (fat + 1) * MSG_SECTOR_SIZE + 4 * (sector % perSector)
+}
+
+/**
+ * Returns a copy of a compound file with 512-byte sectors, and a length that a whole number of
+ * sectors makes, whose first stream in regular sectors named `name` has its last link moved to a
+ * sector appended at the file's end, which holds only the bytes that link needs.
+ *
+ * @remarks
+ * Every byte of the input stays in place except the FAT entry that names the stream's last
+ * sector, so a prefix of the input's length holds a link to the sector at the file's end and
+ * none of its bytes. The stream's size must need two or more sectors.
+ */
+export function moveStreamTail(bytes: Uint8Array, name: string): Uint8Array {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const label = Buffer.from(name, 'utf16le')
+	const entry = requireValue(
+		Array.from(
+			{ length: bytes.length / MSG_DIRECTORY_ENTRY_SIZE },
+			(_, index) => index * MSG_DIRECTORY_ENTRY_SIZE,
+		).find(
+			(offset) =>
+				label.equals(bytes.subarray(offset, offset + label.length)) &&
+				view.getUint32(offset + MSG_PROP_SIZE_OFFSET, true) >= MSG_MINI_STREAM_CUTOFF,
+		),
+		`no stream named ${name} sits in regular sectors`,
+	)
+	const size = view.getUint32(entry + MSG_PROP_SIZE_OFFSET, true)
+	const count = Math.ceil(size / MSG_SECTOR_SIZE)
+	const penultimate = Array.from({ length: count - 2 }).reduce<number>(
+		(sector) => view.getInt32(locateLink(bytes, sector), true),
+		view.getInt32(entry + MSG_PROP_START_BLOCK_OFFSET, true),
+	)
+	const slot = locateLink(bytes, penultimate)
+	const source = (view.getInt32(slot, true) + 1) * MSG_SECTOR_SIZE
+	const appended = bytes.length / MSG_SECTOR_SIZE - 1
+	const linked = patchBytes(
+		bytes,
+		Array.from({ length: 4 }, (_, index) => [slot + index, (appended >>> (8 * index)) & 0xff]),
+	)
+	const tail = size - (count - 1) * MSG_SECTOR_SIZE
+	return Uint8Array.from({ length: bytes.length + tail }, (_, index) =>
+		index < bytes.length ? (linked[index] ?? 0) : (bytes[source + index - bytes.length] ?? 0),
+	)
 }
 
 /**

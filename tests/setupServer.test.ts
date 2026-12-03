@@ -17,7 +17,7 @@ import {
 	isMSGFile,
 	readMicrosoftUUID,
 } from '@src/core'
-import { asciiBytes } from './setup.js'
+import { asciiBytes, patchBytes } from './setup.js'
 import {
 	BURN_EDGES,
 	EMBEDDED_NAMES,
@@ -57,6 +57,8 @@ import {
 	collectRTFCases,
 	computeRTFCRC,
 	frameCompressedRTF,
+	locateLink,
+	moveStreamTail,
 	readFixture,
 } from './setupServer.js'
 
@@ -542,6 +544,40 @@ describe('buildChainFile', () => {
 			1, 2, -1, -1,
 		])
 		expect(new DataView(buildChainFile([[0, 2]]).buffer).getInt32(512, true)).toBe(2)
+	})
+})
+
+describe('locateLink', () => {
+	it('returns the offset of the FAT entry in the FAT sector the header lists for the sector', () => {
+		const bytes = buildChainFile([])
+		const second = patchBytes(bytes, [[0x50, 1]])
+
+		expect([0, 1, 127].map((sector) => locateLink(bytes, sector))).toEqual([512, 516, 1020])
+		expect([128, 129].map((sector) => locateLink(second, sector))).toEqual([1024, 1028])
+	})
+})
+
+describe('moveStreamTail', () => {
+	it('appends the bytes the last link needs and rewrites only the FAT entry that names that link', () => {
+		const bytes = readFixture('test.msg')
+		const moved = moveStreamTail(bytes, '__substg1.0_37010102')
+		const data = new MSG(bytes).attachment(0).bytes
+		const changed = Array.from(bytes.keys()).filter((index) => bytes[index] !== moved[index])
+		const view = new DataView(moved.buffer)
+
+		expect(moved.length - bytes.length).toBe(data.length % 512)
+		expect(moved.subarray(bytes.length)).toEqual(data.subarray(data.length - (data.length % 512)))
+		expect(changed.length).toBeGreaterThan(0)
+		expect(changed.at(-1) ?? 0).toBeLessThan((changed[0] ?? 0) + 4)
+		expect(view.getInt32((changed[0] ?? 0) - ((changed[0] ?? 0) % 4), true)).toBe(
+			bytes.length / 512 - 1,
+		)
+	})
+
+	it('throws for a name no stream in regular sectors carries', () => {
+		expect(() => moveStreamTail(readFixture('test.msg'), '__substg1.0_0037001F')).toThrow(
+			'no stream named __substg1.0_0037001F sits in regular sectors',
+		)
 	})
 })
 

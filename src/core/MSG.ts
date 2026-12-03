@@ -290,7 +290,9 @@ export class MSG implements MSGInterface {
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
 	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or resized below the span the instance was built over
+	 * detached or resized below the span the instance was built over, and with code `MALFORMED`
+	 * when the input's bytes changed after construction so that a chain names a sector the file
+	 * does not hold
 	 */
 	attachment(index: number): MSGAttachment {
 		this.#assertIntact()
@@ -306,8 +308,10 @@ export class MSG implements MSGInterface {
 	 *
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure
-	 * cannot be reconstituted, and with code `RANGE` when the input's buffer is detached or
-	 * resized below the span the instance was built over
+	 * cannot be reconstituted, with code `RANGE` when the input's buffer is detached or
+	 * resized below the span the instance was built over, and with code `MALFORMED` when the
+	 * input's bytes changed after construction so that a chain names a sector the file does not
+	 * hold
 	 */
 	burn(): Uint8Array {
 		if (this.#chain.format !== 'msg' || this.#fields === undefined) {
@@ -785,7 +789,8 @@ export class MSG implements MSGInterface {
 
 	// runs once, before any stream read: the root's mini-stream container, which sits on the FAT
 	// whatever its size, and every stream the tree reaches with a positive size claim exactly the
-	// sectors their sizes need, so every later walk stays inside them; every read finds its entry
+	// sectors their sizes need, each link's needed bytes inside the file or, for a mini link, inside
+	// the root entry's size, so every later read stays inside them; every read finds its entry
 	// through the tree, so an entry outside it is never read and claims nothing
 	#claimSectors(): void {
 		this.#claims = new Int32Array(this.#totalSectors)
@@ -807,7 +812,10 @@ export class MSG implements MSGInterface {
 
 	#claimChain(index: number, entry: MSGDirectoryEntry, mini: boolean): void {
 		const claims = mini ? this.#miniClaims : this.#claims
-		const count = Math.ceil(entry.size / (mini ? MSG_MINI_SECTOR_SIZE : this.#bigBlockSize))
+		const unit = mini ? MSG_MINI_SECTOR_SIZE : this.#bigBlockSize
+		const count = Math.ceil(entry.size / unit)
+		// a mini sector's bytes sit in the mini stream, which ends at the root entry's size
+		const limit = mini ? (this.#properties[0]?.size ?? 0) : this.#byteLength
 		const visited = new Set<number>()
 		let sector = entry.start
 		for (let link = 0; link < count; link++) {
@@ -816,6 +824,14 @@ export class MSG implements MSGInterface {
 					'MALFORMED',
 					`Directory entry ${index} chain ends at link ${link} of the ${count} its size needs`,
 					{ index, sector, link, count, mini },
+				)
+			}
+			const end = (mini ? sector : sector + 1) * unit + Math.min(unit, entry.size - link * unit)
+			if (end > limit) {
+				throw new MSGError(
+					'MALFORMED',
+					`Directory entry ${index} link ${link} needs bytes to offset ${end} of the ${mini ? 'mini stream' : 'file'}, which holds ${limit}`,
+					{ index, sector, link, end, limit, mini },
 				)
 			}
 			this.#trackSector(
@@ -905,7 +921,7 @@ export class MSG implements MSGInterface {
 		return this.#walkChain(entry.start, Math.ceil(entry.size / MSG_MINI_SECTOR_SIZE), true)
 	}
 
-	// #claimSectors admitted the size and the chain of every stream entry this reads
+	// #claimSectors admitted the size, the chain, and each link's bytes of every stream entry this reads
 	#readEntry(entry: MSGDirectoryEntry): Uint8Array {
 		if (entry.size === 0) return new Uint8Array(0)
 		if (entry.size < MSG_MINI_STREAM_CUTOFF) {

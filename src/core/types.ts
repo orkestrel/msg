@@ -518,7 +518,9 @@ export interface MSGInterface {
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
 	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or resized below the span the instance was built over
+	 * detached or resized below the span the instance was built over, and with code `MALFORMED`
+	 * when the input's bytes changed after construction so that a chain names a sector the file
+	 * does not hold
 	 */
 	attachment(index: number): MSGAttachment
 
@@ -528,8 +530,10 @@ export interface MSGInterface {
 	 *
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure — `.eml` input, or a
-	 * missing root entry — cannot be reconstituted, and with code `RANGE` when the input's buffer
-	 * is detached or resized below the span the instance was built over
+	 * missing root entry — cannot be reconstituted, with code `RANGE` when the input's buffer
+	 * is detached or resized below the span the instance was built over, and with code `MALFORMED`
+	 * when the input's bytes changed after construction so that a chain names a sector the file
+	 * does not hold
 	 */
 	burn(): Uint8Array
 }
