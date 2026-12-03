@@ -205,6 +205,15 @@ describe('parseMIMEPart', () => {
 		expect(parseMIMEPart(raw).parts.map((child) => Array.from(child.body))).toEqual([[0x41]])
 	})
 
+	it('returns no children for an RFC 2231 boundary that holds a line feed', () => {
+		const body = '--a\nb\r\nA\r\n--a\nb--'
+		const part = parseMIMEPart(
+			buildEml([['Content-Type', "multipart/mixed; boundary*=utf-8''a%0Ab"]], body),
+		)
+		expect(part.parts).toEqual([])
+		expect(part.body).toEqual(asciiBytes(body))
+	})
+
 	it('parses nested multipart parts recursively', () => {
 		const raw = buildEml(
 			MIXED,

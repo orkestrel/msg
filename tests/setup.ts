@@ -77,6 +77,7 @@ export const DELIMITER_SCANS: ReadonlyArray<
 	['a body with no delimiter line', 'Hello, no delimiter.', 'b1', []],
 	['an empty body', '', 'b1', []],
 	['an empty boundary', '--\r\n--b1\r\n', '', []],
+	['a boundary that holds a line feed', '--a\nb\r\n', 'a\nb', []],
 	['a close delimiter alone', '--b1--', 'b1', [[0, 6, true]]],
 	[
 		'an open delimiter then a close delimiter',
@@ -190,6 +191,30 @@ export const CHILDLESS_CONTAINERS: ReadonlyArray<
 		],
 		'Q2Fmw6k=',
 		'Café',
+		[],
+	],
+	[
+		'an attached container whose delimiters enclose nothing as no content',
+		[
+			['Content-Type', 'multipart/mixed; boundary="b1"'],
+			['Content-Disposition', 'attachment'],
+		],
+		'--b1\r\n--b1--\r\n',
+		'',
+		[],
+	],
+	[
+		'a non-multipart type that names a boundary as text',
+		[['Content-Type', 'text/plain; boundary="b"']],
+		'--b\r\nwhole body\r\n--b--\r\n',
+		'--b\r\nwhole body\r\n--b--\r\n',
+		[],
+	],
+	[
+		'a boundary that holds a line feed as text',
+		[['Content-Type', "multipart/mixed; boundary*=utf-8''a%0Ab"]],
+		'--a\nb\r\nX\r\n--a\nb--\r\n',
+		'--a\nb\r\nX\r\n--a\nb--\r\n',
 		[],
 	],
 	[

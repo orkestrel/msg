@@ -794,7 +794,8 @@ export function detectFormat(
  * @remarks
  * A delimiter line starts with `--` and the boundary, optionally followed by `--` for the close
  * delimiter, then transport padding and a line end, CRLF or bare LF, or the body's end. A line that
- * extends the boundary is no delimiter, and an empty `boundary` finds none. The scan reads each line
+ * extends the boundary is no delimiter. An empty `boundary` finds none, and neither does a
+ * `boundary` that holds a line feed, because no single line can carry it. The scan reads each line
  * once.
  *
  * @param body - The multipart body bytes, after the container's header block
@@ -809,7 +810,7 @@ export function detectFormat(
  */
 export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIMEDelimiter[] {
 	const delimiters: MIMEDelimiter[] = []
-	if (boundary === '') return delimiters
+	if (boundary === '' || boundary.includes('\n')) return delimiters
 	const delimiter = new TextEncoder().encode(`--${boundary}`)
 	for (let line = 0; line < body.length; line = body.indexOf(0x0a, line) + 1 || body.length) {
 		if (!delimiter.every((value, offset) => body[line + offset] === value)) continue
