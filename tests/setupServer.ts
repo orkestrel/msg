@@ -13,6 +13,7 @@ import {
 	MSG_CATEGORY_DIRECTORY,
 	MSG_CATEGORY_DOCUMENT,
 	MSG_CATEGORY_ROOT,
+	MSG_DIRECTORY_ENTRY_SIZE,
 	MSG_HEADER_BAT_COUNT_OFFSET,
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_PROPERTY_START_OFFSET,
@@ -111,6 +112,7 @@ export const MSG_CONDITIONS: readonly string[] = Object.freeze([
 	'burnEmlRefused',
 	'burnOversizedName',
 	'burnCyclicGraph',
+	'burnVolumeOverBound',
 ])
 
 /** Pairs prose concepts in `why` cells with the condition columns that ground them. */
@@ -665,6 +667,23 @@ export function collectMsgCases(): readonly MatrixCase[] {
 			behavior: isMSGError(cyclicBurnErr) ? 'refused' : 'other',
 			format: 'msg',
 			errorCode: isMSGError(cyclicBurnErr) ? cyclicBurnErr.code : 'clear',
+		},
+	})
+
+	const overBoundErr = captureError(
+		() => new MSG(buildBurnFile({ embeddings: 256, named: 0, empty: 2048 })),
+	)
+	cases.push({
+		label: 'burn/burnVolumeOverBound',
+		subject: buildMsgSubject({
+			area: 'burn',
+			boundary: 'constructor',
+			condition: 'burnVolumeOverBound',
+		}),
+		observed: {
+			behavior: isMSGError(overBoundErr) ? 'refused' : 'parsed',
+			format: 'msg',
+			errorCode: isMSGError(overBoundErr) ? overBoundErr.code : 'clear',
 		},
 	})
 
@@ -1251,6 +1270,119 @@ export function buildNameStorage(
 			{ name: '__substg1.0_00040102', bytes: strings ?? table },
 		],
 	}
+}
+
+/**
+ * Describes a `.msg` file for {@link buildBurnFile}: sibling attachments that each embed a message,
+ * under a root `__nameid_version1.0` storage that every embedded message's standalone burn copies.
+ *
+ * @remarks
+ * - `embeddings` — the sibling attachments, each embedding a message whose property stream holds
+ *   its 24-byte header alone
+ * - `named` — the byte length of the storage's string stream, beside its empty GUID and entry
+ *   streams
+ * - `empty` — the zero-length streams the storage carries beside those three
+ * - `body` — the byte length of a `PidTagBody` stream the first embedded message carries; none
+ *   when absent
+ * - `codepage` — the `PidTagMessageCodepage` the root message carries; none when absent
+ * - `storage` — the byte length of a `Contents` stream in the custom storage of an `afStorage`
+ *   attachment after the embeddings; no such attachment when absent
+ */
+export interface BurnFixture {
+	readonly embeddings: number
+	readonly named: number
+	readonly empty: number
+	readonly body?: number
+	readonly codepage?: number
+	readonly storage?: number
+}
+
+/**
+ * Lists pairs of {@link BurnFixture} files, each row a label, a file whose declared burn volume
+ * equals 64 times its byte length, and the same file with its `body` or `storage` stream one byte
+ * longer, which keeps the length because that stream stays inside the same 512-byte sectors.
+ */
+export const BURN_EDGES: ReadonlyArray<readonly [string, BurnFixture, BurnFixture]> = Object.freeze(
+	[
+		[
+			'a body stream',
+			{ embeddings: 128, named: 94108, empty: 0, body: 8576 },
+			{ embeddings: 128, named: 94108, empty: 0, body: 8577 },
+		],
+		[
+			'a body stream and a root codepage',
+			{ embeddings: 128, named: 94092, empty: 0, body: 8576, codepage: 1252 },
+			{ embeddings: 128, named: 94092, empty: 0, body: 8577, codepage: 1252 },
+		],
+		[
+			'a custom storage attachment',
+			{ embeddings: 128, named: 94617, empty: 0, storage: 8680 },
+			{ embeddings: 128, named: 94617, empty: 0, storage: 8681 },
+		],
+	],
+)
+
+/** Builds the `.msg` file a {@link BurnFixture} describes, through `buildMessageFile`. */
+export function buildBurnFile(fixture: BurnFixture): Uint8Array {
+	const storage = buildNameStorage([], new Uint8Array(fixture.named))
+	const custom: MessageFixture = {
+		properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(6)]],
+		object: { nodes: [{ name: 'Contents', bytes: new Uint8Array(fixture.storage ?? 0) }] },
+	}
+	return buildMessageFile({
+		properties:
+			fixture.codepage === undefined
+				? []
+				: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(fixture.codepage)]],
+		attachments: [
+			...Array.from({ length: fixture.embeddings }, (_, index) =>
+				embedMessage(
+					index === 0 && fixture.body !== undefined
+						? { streams: [[PROPERTY_TAGS.body, new Uint8Array(fixture.body)]] }
+						: {},
+				),
+			),
+			...(fixture.storage === undefined ? [] : [custom]),
+		],
+		nodes: [
+			{
+				...storage,
+				children: [
+					...(storage.children ?? []),
+					...Array.from({ length: fixture.empty }, (_, index) => ({
+						name: `__substg1.0_${(0x1000 + index).toString(16).toUpperCase()}0102`,
+						bytes: new Uint8Array(0),
+					})),
+				],
+			},
+		],
+	})
+}
+
+/**
+ * Computes the bytes the standalone burns of a {@link buildBurnFile} file write, from the
+ * fixture's declared sizes alone.
+ *
+ * @remarks
+ * Each embedded burn writes one directory record for its root entry, the embedded message's
+ * property stream, the copied `__nameid_version1.0` storage, its three tables, and each of its
+ * `empty` streams. Its streams carry the property stream widened from the 24-byte embedded header
+ * to the 32-byte top-level one, plus the 16-byte codepage property when the root carries a
+ * codepage, and the `named` string bytes. The first burn also writes the `body` stream and its
+ * record. The `afStorage` attachment's burn writes three records, for its root entry, its 24-byte
+ * property stream, and its `Contents` stream, and the stream bytes of both.
+ */
+export function computeBurnVolume(fixture: BurnFixture): number {
+	const records = 6 + fixture.empty
+	const properties = fixture.codepage === undefined ? 32 : 48
+	const body = fixture.body === undefined ? 0 : MSG_DIRECTORY_ENTRY_SIZE + fixture.body
+	const storage =
+		fixture.storage === undefined ? 0 : 3 * MSG_DIRECTORY_ENTRY_SIZE + 24 + fixture.storage
+	return (
+		fixture.embeddings * (records * MSG_DIRECTORY_ENTRY_SIZE + properties + fixture.named) +
+		body +
+		storage
+	)
 }
 
 /**

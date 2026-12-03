@@ -93,11 +93,12 @@ How Unicode properties, encodings, embedded messages, and attachment bounds beha
 
 ## CFB burning and reconstitution
 
-How `burn()` and `burnCFB()` round-trip valid structures and refuse unburnable trees.
+How `burn()` and `burnCFB()` round-trip valid structures and refuse unburnable trees, and how the constructor bounds the burns its embedded messages need.
 
-| id     | area | inputForm | boundary | condition         | behavior   | format | errorCode | why                                                                             | state | today |
-| ------ | ---- | --------- | -------- | ----------------- | ---------- | ------ | --------- | ------------------------------------------------------------------------------- | ----- | ----- |
-| msg-29 | burn |           |          | roundTripBurn     | rebuiltCfb | msg    | clear     | Calling burn reconstitutes a valid CFB stream that reparses identically.        | holds |       |
-| msg-30 | burn |           |          | burnEmlRefused    | refused    | eml    | BURN      | Calling burn on an EML message refuses with BURN.                               | holds |       |
-| msg-31 | burn |           | helper   | burnOversizedName | refused    | msg    | BURN      | Through burnCFB, directory names past the CFB character limit refuse with BURN. | holds |       |
-| msg-32 | burn |           | helper   | burnCyclicGraph   | refused    | msg    | BURN      | Through burnCFB, cyclic directory graphs refuse with BURN.                      | holds |       |
+| id     | area | inputForm | boundary    | condition           | behavior   | format | errorCode | why                                                                                                           | state | today |
+| ------ | ---- | --------- | ----------- | ------------------- | ---------- | ------ | --------- | ------------------------------------------------------------------------------------------------------------- | ----- | ----- |
+| msg-29 | burn |           |             | roundTripBurn       | rebuiltCfb | msg    | clear     | Calling burn reconstitutes a valid CFB stream that reparses identically.                                      | holds |       |
+| msg-30 | burn |           |             | burnEmlRefused      | refused    | eml    | BURN      | Calling burn on an EML message refuses with BURN.                                                             | holds |       |
+| msg-31 | burn |           | helper      | burnOversizedName   | refused    | msg    | BURN      | Through burnCFB, directory names past the CFB character limit refuse with BURN.                               | holds |       |
+| msg-32 | burn |           | helper      | burnCyclicGraph     | refused    | msg    | BURN      | Through burnCFB, cyclic directory graphs refuse with BURN.                                                    | holds |       |
+| msg-33 | burn |           | constructor | burnVolumeOverBound | refused    | msg    | RANGE     | Standalone burns that would write past MSG_MAX_BURN_FACTOR times the input refuse with RANGE before any burn. | holds |       |

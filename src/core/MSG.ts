@@ -76,6 +76,7 @@ import {
 	MSG_MAPI_RECIPIENT_BCC,
 	MSG_BURNER_NAME_MAX,
 	MSG_MAX_HIERARCHY_DEPTH,
+	MSG_MAX_BURN_FACTOR,
 	FALLBACK_ATTACHMENT_NAME,
 	FALLBACK_CHARSET,
 } from './constants.js'
@@ -146,8 +147,10 @@ export class MSG implements MSGInterface {
 	 * @param input - Raw MSG bytes, or an {@link EmailInput} for EML/MSG parsing
 	 * @param options - Parser configuration
 	 * @throws {@link MSGError} with code `UNSUPPORTED` when `options.encoding` names a label the
-	 * host's `TextDecoder` refuses, and with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`, or `RANGE`
-	 * when the input cannot be parsed
+	 * host's `TextDecoder` refuses, with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`, or `RANGE`
+	 * when the input cannot be parsed, and with code `RANGE` when the standalone burns of its
+	 * embedded messages and storages would write more than {@link MSG_MAX_BURN_FACTOR} times the
+	 * input's byte length
 	 */
 	constructor(input: MSGInput, options?: MSGOptions) {
 		const encoding = options?.encoding
@@ -203,6 +206,22 @@ export class MSG implements MSGInterface {
 			this.#named = this.#readNamedProperties()
 
 			const fields = this.#extractFields()
+			const root = this.#properties[0]
+			// each embedded burn adds what a folder with no members of its own gains, less its root record
+			const named =
+				root === undefined
+					? 0
+					: this.#measureFolder({ ...root, children: [] }, true, undefined) -
+						MSG_DIRECTORY_ENTRY_SIZE
+			const volume = this.#measureBurns(fields, fields.messageCodepage, named)
+			const max = MSG_MAX_BURN_FACTOR * this.#byteLength
+			if (volume > max) {
+				throw new MSGError(
+					'RANGE',
+					`the standalone burns of the embedded messages and storages would write ${volume} bytes, past MSG_MAX_BURN_FACTOR (${MSG_MAX_BURN_FACTOR}) times the ${this.#byteLength}-byte input`,
+					{ bytes: volume, max },
+				)
+			}
 			this.#fields = fields
 			this.#chain = {
 				format: 'msg',
@@ -302,6 +321,49 @@ export class MSG implements MSGInterface {
 						),
 			),
 		]
+	}
+
+	// the bytes the burns #collectMessages performs write; `named` is the copied named-property storage,
+	// measured once, because walking it per embedded burn pays the embeddings × entries the bound refuses
+	#measureBurns(fields: MSGFieldData, codepage: number | undefined, named: number): number {
+		return (fields.attachments ?? []).reduce((total, attachment) => {
+			const storage =
+				attachment.folder === undefined ? undefined : this.#properties[attachment.folder]
+			if (storage === undefined) return total
+			// #readAttachment burns an embedded message carrying this codepage, as #readPaddedEntry pads
+			const inherited =
+				attachment.nested?.messageCodepage === undefined
+					? (attachment.messageCodepage ?? codepage)
+					: undefined
+			const padded = (storage.children ?? []).filter((index) => {
+				const child = this.#properties[index]
+				return child?.category === MSG_CATEGORY_DOCUMENT && child.name === '__properties_version1.0'
+			}).length
+			const copied =
+				attachment.embedded === true ? named + padded * (inherited === undefined ? 8 : 24) : 0
+			const nested =
+				attachment.nested === undefined
+					? 0
+					: this.#measureBurns(
+							attachment.nested,
+							attachment.nested.messageCodepage ?? attachment.messageCodepage ?? codepage,
+							named,
+						)
+			return total + this.#measureFolder(storage, false, undefined) + copied + nested
+		}, 0)
+	}
+
+	// the bytes #burnFolder writes for `folder`: one directory record per entry, the root's included,
+	// and each stream's length, read from #collectBurnerEntries without calling a provider
+	#measureFolder(
+		folder: MSGDirectoryEntry,
+		embedded: boolean,
+		codepage: number | undefined,
+	): number {
+		return this.#collectBurnerEntries(folder, 1, embedded, codepage).entries.reduce(
+			(total, entry) => total + MSG_DIRECTORY_ENTRY_SIZE + entry.length,
+			MSG_DIRECTORY_ENTRY_SIZE,
+		)
 	}
 
 	#readAttachment(

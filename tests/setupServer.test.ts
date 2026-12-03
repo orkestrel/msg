@@ -19,14 +19,17 @@ import {
 } from '@src/core'
 import { asciiBytes } from './setup.js'
 import {
+	BURN_EDGES,
 	EMBEDDED_NAMES,
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
+	buildBurnFile,
 	buildCompoundFile,
 	buildMessageFile,
 	buildMessageNodes,
 	buildNameStorage,
 	collectCompoundEntries,
+	computeBurnVolume,
 	embedMessage,
 	encodeFileTimeValue,
 	encodeFixedValue,
@@ -134,8 +137,9 @@ describe('MSG_BOUNDARIES', () => {
 })
 
 describe('MSG_CONDITIONS', () => {
-	it('exposes the msg condition catalog', () => {
-		expect(MSG_CONDITIONS.length).toBe(32)
+	it('exposes the msg condition catalog, the burn volume bound included', () => {
+		expect(MSG_CONDITIONS.length).toBe(33)
+		expect(MSG_CONDITIONS).toContain('burnVolumeOverBound')
 	})
 })
 
@@ -156,7 +160,8 @@ describe('buildMsgSubject', () => {
 describe('collectMsgCases', () => {
 	it('collects real msg parser, burner, and MIME observation cases', () => {
 		const cases = collectMsgCases()
-		expect(cases.length).toBe(32)
+		expect(cases.length).toBe(33)
+		expect(cases.map((entry) => entry.label)).toContain('burn/burnVolumeOverBound')
 	})
 })
 
@@ -533,4 +538,84 @@ describe('buildNameStorage', () => {
 
 		expect(storage.children?.[2]?.bytes).toBe(strings)
 	})
+})
+
+describe('buildBurnFile', () => {
+	it('builds sibling embeddings under a root named-property storage of the declared sizes', () => {
+		const bytes = buildBurnFile({ embeddings: 2, named: 10, empty: 3, body: 5, codepage: 1251 })
+		const expected = buildMessageFile({
+			properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+			attachments: [
+				embedMessage({ streams: [[PROPERTY_TAGS.body, new Uint8Array(5)]] }),
+				embedMessage({}),
+			],
+			nodes: [
+				{
+					name: '__nameid_version1.0',
+					children: [
+						{ name: '__substg1.0_00020102', bytes: new Uint8Array(0) },
+						{ name: '__substg1.0_00030102', bytes: new Uint8Array(0) },
+						{ name: '__substg1.0_00040102', bytes: new Uint8Array(10) },
+						{ name: '__substg1.0_10000102', bytes: new Uint8Array(0) },
+						{ name: '__substg1.0_10010102', bytes: new Uint8Array(0) },
+						{ name: '__substg1.0_10020102', bytes: new Uint8Array(0) },
+					],
+				},
+			],
+		})
+
+		expect(bytes).toStrictEqual(expected)
+		expect(new MSG(bytes).chain.messages).toHaveLength(3)
+	})
+
+	it('adds a custom storage attachment holding the declared Contents bytes after the embeddings', () => {
+		expect(buildBurnFile({ embeddings: 1, named: 0, empty: 0, storage: 7 })).toStrictEqual(
+			buildMessageFile({
+				attachments: [
+					embedMessage({}),
+					{
+						properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(6)]],
+						object: { nodes: [{ name: 'Contents', bytes: new Uint8Array(7) }] },
+					},
+				],
+				nodes: [buildNameStorage([], new Uint8Array(0))],
+			}),
+		)
+	})
+
+	it('builds no body stream and no root codepage when the fixture declares neither', () => {
+		expect(buildBurnFile({ embeddings: 1, named: 0, empty: 0 })).toStrictEqual(
+			buildMessageFile({
+				attachments: [embedMessage({})],
+				nodes: [buildNameStorage([], new Uint8Array(0))],
+			}),
+		)
+	})
+})
+
+describe('computeBurnVolume', () => {
+	it('counts each burn record at 128 bytes beside the widened property stream, the copied strings, and the first body', () => {
+		// 2 × (9 records × 128 + 32 + 10) + (128 + 5)
+		expect(computeBurnVolume({ embeddings: 2, named: 10, empty: 3, body: 5 })).toBe(2521)
+		// the codepage property adds 16 bytes to each property stream
+		expect(computeBurnVolume({ embeddings: 2, named: 10, empty: 3, body: 5, codepage: 1251 })).toBe(
+			2553,
+		)
+		expect(computeBurnVolume({ embeddings: 0, named: 10, empty: 3 })).toBe(0)
+		// the custom storage burn: 3 records × 128 + a 24-byte property stream + 7 Contents bytes
+		expect(computeBurnVolume({ embeddings: 0, named: 10, empty: 3, storage: 7 })).toBe(415)
+	})
+})
+
+describe('BURN_EDGES', () => {
+	it.each(BURN_EDGES)(
+		'pairs a file with %s at 64 times its length with a same-length file one byte over',
+		(_, edge, over) => {
+			const length = buildBurnFile(edge).length
+
+			expect(computeBurnVolume(edge)).toBe(64 * length)
+			expect(computeBurnVolume(over)).toBe(64 * length + 1)
+			expect(buildBurnFile(over).length).toBe(length)
+		},
+	)
 })

@@ -16,8 +16,10 @@ import {
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
 	MSG_PROP_START_BLOCK_OFFSET,
+	MSG_MAX_HIERARCHY_DEPTH,
 	MSG_SECTOR_SIZE,
 	MIME_MAX_DEPTH,
+	createMSG,
 } from '@src/core'
 import { attempt } from '@orkestrel/contract'
 import { captureError, requireValue } from '@orkestrel/test'
@@ -30,14 +32,17 @@ import {
 	bigBlockSizeOf,
 } from '../../setup.js'
 import {
+	BURN_EDGES,
 	EMBEDDED_NAMES,
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
+	buildBurnFile,
 	buildCompoundFile,
 	buildCompressedRTF,
 	buildHTMLMessage,
 	buildMessageFile,
 	buildNameStorage,
+	computeBurnVolume,
 	embedMessage,
 	encodeFileTimeValue,
 	encodeFixedValue,
@@ -314,6 +319,79 @@ describe('MSG — embedded messages', () => {
 		expect(new MSG(bytes).chain.messages[0]?.attachments).toStrictEqual([
 			{ name: 'shared.docx', mimeType: 'application/octet-stream', bytes: new Uint8Array(0) },
 		])
+	})
+})
+
+// the expected volume comes from the fixture's declared sizes (computeBurnVolume), never from MSG.ts
+describe('MSG — burn volume bound', () => {
+	it('refuses sibling embeddings that each copy a large named-property stream with RANGE, through new MSG and createMSG', () => {
+		const fixture = { embeddings: 256, named: 524288, empty: 0 }
+		const bytes = buildBurnFile(fixture)
+		const thrown = captureError(() => new MSG(bytes))
+		const result = createMSG(bytes)
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ bytes: computeBurnVolume(fixture), max: 64 * bytes.length },
+		])
+		expect(result.success ? 'parsed' : isMSGError(result.error) && result.error.code).toBe('RANGE')
+		expect(computeBurnVolume(fixture)).toBeGreaterThan(64 * bytes.length)
+	})
+
+	it('refuses sibling embeddings under a named-property storage of zero-length streams alone with RANGE', () => {
+		const fixture = { embeddings: 256, named: 0, empty: 2048 }
+		const bytes = buildBurnFile(fixture)
+		const thrown = captureError(() => new MSG(bytes))
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ bytes: computeBurnVolume(fixture), max: 64 * bytes.length },
+		])
+		expect(computeBurnVolume(fixture)).toBeGreaterThan(64 * bytes.length)
+	})
+
+	it.each(BURN_EDGES)(
+		'parses a file with %s whose burns write exactly the bound and refuses it one byte over',
+		(_, edge, over) => {
+			const bytes = buildBurnFile(edge)
+			const overBytes = buildBurnFile(over)
+			const thrown = captureError(() => new MSG(overBytes))
+
+			expect(new MSG(bytes).chain.messages).toHaveLength(edge.embeddings + 1)
+			expect(overBytes.length).toBe(bytes.length)
+			expect(computeBurnVolume(edge)).toBe(64 * bytes.length)
+			expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+				'RANGE',
+				{ bytes: 64 * bytes.length + 1, max: 64 * bytes.length },
+			])
+		},
+	)
+
+	it('refuses sibling embeddings one level down inside an embedded message with RANGE', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				embedMessage({ attachments: Array.from({ length: 256 }, () => embedMessage({})) }),
+			],
+			nodes: [buildNameStorage([], new Uint8Array(524288))],
+		})
+		const thrown = captureError(() => new MSG(bytes))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('still parses a depth-only embedding chain at the hierarchy bound into one message per level', () => {
+		// an embedding takes two directory levels, so the deepest chain the bound admits embeds 31 times
+		const deepest = MSG_MAX_HIERARCHY_DEPTH / 2 - 1
+		const chain = Array.from({ length: deepest }).reduce<MessageFixture>(
+			(inner) => ({ attachments: [embedMessage(inner)] }),
+			{ attachments: [{ streams: [[PROPERTY_TAGS.attachData, new Uint8Array(1)]] }] },
+		)
+		const thrown = captureError(
+			() => new MSG(buildMessageFile({ attachments: [embedMessage(chain)] })),
+		)
+
+		expect(new MSG(buildMessageFile(chain)).chain.messages).toHaveLength(deepest + 1)
+		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
 	})
 })
 

@@ -106,6 +106,18 @@ export const MSG_PROP_NO_INDEX = -1
 export const MSG_MAX_HIERARCHY_DEPTH = 64
 
 /**
+ * Caps the bytes the standalone burns of one `.msg` construction write, each stream's length plus
+ * one directory record per entry, as a multiple of the input's byte length (`64`).
+ *
+ * @remarks
+ * An input that only nests is never refused: each entry is written once per embedding level, and
+ * an embedding takes two directory levels, so {@link MSG_MAX_HIERARCHY_DEPTH} admits at most half
+ * this many writes of any entry. Every embedded message's burn also copies the root's
+ * named-property storage, and the cap refuses the volume those copies grow to.
+ */
+export const MSG_MAX_BURN_FACTOR = MSG_MAX_HIERARCHY_DEPTH
+
+/**
  * Holds the fixed size in bytes (128) of one CFB directory entry, read by the parse path and
  * written by every burn.
  */
