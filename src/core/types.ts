@@ -311,8 +311,10 @@ export type EmailFormat = 'eml' | 'msg'
  * Represents a parsed MIME header: its primary value and its parameter map.
  *
  * @remarks
- * - `value` — primary header value (before first semicolon)
- * - `params` — key-value parameter map, for example `charset` and `boundary`
+ * - `value` — primary header value: the text before the first top-level semicolon for a header
+ *   `MIME_PARAMETER_HEADERS` lists, and the whole trimmed value for every other header
+ * - `params` — key-value parameter map, for example `charset` and `boundary`; empty for a header
+ *   `MIME_PARAMETER_HEADERS` does not list
  */
 export interface MIMEHeader {
 	readonly value: string

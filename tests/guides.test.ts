@@ -51,10 +51,14 @@ await new GuideCommand({
 		decodeMIMEEncoding,
 		decodeMIMEText,
 		decodeQuotedPrintable,
+		decodePercentEncoding,
 		decodeText,
 		detectFormat,
+		extractAddresses,
 		extractMessage,
 		extractMessageFromMSG,
+		extractMIMEHeader,
+		extractMIMEHeaders,
 		fileTimeToUTCString,
 		formatEmailAddress,
 		inferCharset,
@@ -71,10 +75,13 @@ await new GuideCommand({
 		parseMIMEPart,
 		readMicrosoftUUID,
 		readUTF16String,
+		removeComments,
 		roundUpToMultiple,
+		scanSeparators,
 		supportsEncoding,
 		toHexLower,
 		truncateAtNull,
+		unquoteText,
 	} = await import('@src/core')
 	const { describe, expect, it } = await import('vitest')
 	const { readFixture } = await import('./setupServer.js')
@@ -247,6 +254,26 @@ await new GuideCommand({
 			expect(readMicrosoftUUID(new Uint8Array(16), 0)).toMatch(
 				/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u,
 			)
+		})
+
+		it('reads the header values the Helpers fence closing block annotates', () => {
+			expect(scanSeparators('a; b="c;d"; e', ';')).toStrictEqual([1, 10])
+			expect(removeComments('text/plain (Plain text)')).toBe('text/plain')
+			expect(unquoteText('"Roe, Rick"')).toBe('Roe, Rick')
+			expect(decodePercentEncoding('r%C3%A9sum%C3%A9')).toStrictEqual(
+				new TextEncoder().encode('résumé'),
+			)
+			expect(
+				extractMIMEHeader("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf").params.get(
+					'filename',
+				),
+			).toBe('résumé.pdf')
+			expect(extractMIMEHeaders('Subject: Minutes; draft two').get('subject')?.value).toBe(
+				'Minutes; draft two',
+			)
+			expect(
+				extractAddresses('Team <team@example.test>, "Roe, Rick" <rick@example.test>'),
+			).toStrictEqual(['Team <team@example.test>', 'Roe, Rick <rick@example.test>'])
 		})
 
 		it('burns the Shapers fence entry list into bytes the magic check accepts', () => {

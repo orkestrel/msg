@@ -32,6 +32,7 @@ import {
 	decodeMIMEEncoding,
 	decodeMIMEText,
 	decodeMIMEWords,
+	extractAddresses,
 	formatEmailAddress,
 } from './helpers.js'
 
@@ -466,20 +467,9 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  * @returns Structured EmailMessage
  */
 export function extractMessage(part: MIMEPart): EmailMessage {
-	const from = decodeMIMEWords(part.headers.get('from')?.value ?? '')
-	const recipientValues = ['to', 'cc'].map((name) =>
-		decodeMIMEWords(part.headers.get(name)?.value ?? ''),
-	)
-	const recipients = recipientValues.map((value) =>
-		value.length === 0
-			? []
-			: value
-					.split(',')
-					.map((address) => address.trim())
-					.filter((address) => address.length > 0),
-	)
-	const to = recipients[0] ?? []
-	const cc = recipients[1] ?? []
+	const from = extractAddresses(part.headers.get('from')?.value ?? '').join(', ')
+	const to = extractAddresses(part.headers.get('to')?.value ?? '')
+	const cc = extractAddresses(part.headers.get('cc')?.value ?? '')
 
 	const rawDate = part.headers.get('date')?.value
 	const parsed = rawDate === undefined ? undefined : new Date(rawDate)

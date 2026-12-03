@@ -58,6 +58,39 @@ describe('MSG — eml input', () => {
 		const attachment = requireValue(message.attachments[0])
 		expect(Array.from(attachment.bytes)).toEqual(Array.from({ length: 256 }, (_, index) => index))
 	})
+
+	it('reads an RFC 2231 extended filename in its declared charset', () => {
+		const bytes = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="ZZ"']],
+			"--ZZ\r\nContent-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf\r\n\r\nx\r\n--ZZ--",
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.attachments.map((attachment) => attachment.name)).toEqual(['résumé.pdf'])
+	})
+
+	it('reads a quoted filename that holds a semicolon whole', () => {
+		const bytes = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="ZZ"']],
+			'--ZZ\r\nContent-Disposition: attachment; filename="a;b.pdf"\r\n\r\nx\r\n--ZZ--',
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.attachments.map((attachment) => attachment.name)).toEqual(['a;b.pdf'])
+	})
+
+	it('splits a To list into one entry per mailbox, a quoted name holding a comma included', () => {
+		const bytes = buildEml(
+			[['To', 'Team <team@example.test>, "Roe, Rick" <rick@example.test>']],
+			'Body',
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.to).toEqual(['Team <team@example.test>', 'Roe, Rick <rick@example.test>'])
+	})
+
+	it('reads a Subject that holds a semicolon whole', () => {
+		const bytes = buildEml([['Subject', 'Minutes; draft two']], 'Body')
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.subject).toBe('Minutes; draft two')
+	})
 })
 
 // === msg parsing — happy path across all four fixtures

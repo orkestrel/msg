@@ -454,6 +454,18 @@ export const FALLBACK_CHARSET = 'windows-1252'
 export const FALLBACK_ATTACHMENT_NAME = 'attachment'
 
 /**
+ * Lists the lowercase header names whose value `extractMIMEHeaders` reads as a value and a
+ * parameter list (RFC 2045 § 5.1, RFC 2183): `content-type` and `content-disposition`.
+ *
+ * @remarks
+ * Every other header keeps its whole value, so a `;` in a `Subject` stays in the subject.
+ */
+export const MIME_PARAMETER_HEADERS: readonly string[] = Object.freeze([
+	'content-type',
+	'content-disposition',
+])
+
+/**
  * Maps a common MIME type to the file extension `inferExtension` gives it during file extraction.
  */
 export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([

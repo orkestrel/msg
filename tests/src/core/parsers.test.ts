@@ -157,6 +157,14 @@ describe('parseMIMEPart', () => {
 		expect(child.body.buffer).toBe(raw.buffer)
 	})
 
+	it('splits at a quoted boundary that holds a semicolon', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="a;b"; charset=utf-8']],
+			'--a;b\r\n\r\nA\r\n--a;b--',
+		)
+		expect(parseMIMEPart(raw).parts.map((child) => Array.from(child.body))).toEqual([[0x41]])
+	})
+
 	it('parses nested multipart parts recursively', () => {
 		const raw = buildEml(
 			MIXED,

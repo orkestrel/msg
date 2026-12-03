@@ -2,7 +2,7 @@ import type { MIMEPart } from './types.js'
 import { isSafeInteger } from '@orkestrel/contract'
 import { MSGError } from './errors.js'
 import { MIME_MAX_DEPTH } from './constants.js'
-import { decodeText, inferCharset, parseMIMEHeaders } from './helpers.js'
+import { decodeText, extractMIMEHeaders, inferCharset } from './helpers.js'
 
 // === MIME Parsers
 
@@ -52,7 +52,7 @@ export function parseMIMEPart(bytes: Uint8Array, depth = 0): MIMEPart {
 	const header = bytes.subarray(0, blank)
 	const body = bytes.subarray(blank + (bytes[blank] === 0x0a ? 1 : 2))
 
-	const headers = parseMIMEHeaders(decodeText(header, inferCharset(header)) ?? '')
+	const headers = extractMIMEHeaders(decodeText(header, inferCharset(header)) ?? '')
 	const contentType = headers.get('content-type')
 	const primaryType = ((contentType?.value ?? '').split(';')[0] ?? '').trim().toLowerCase()
 	const boundary = contentType?.params.get('boundary') ?? ''

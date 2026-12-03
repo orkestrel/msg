@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodeBase64, decodeUTF16LE } from '@orkestrel/codec'
+import { decodeBase64, decodeUTF16LE, encodeUTF8 } from '@orkestrel/codec'
 import {
 	isMSGFile,
 	MSG_FILE_HEADER,
@@ -17,11 +17,17 @@ import {
 	computeSectors,
 	compareCFBName,
 	detectFormat,
-	parseMIMEHeaders,
+	scanSeparators,
+	removeComments,
+	unquoteText,
+	decodePercentEncoding,
+	extractMIMEHeader,
+	extractMIMEHeaders,
 	decodeMIMEEncoding,
 	decodeMIMEText,
 	decodeMIMEWords,
 	formatEmailAddress,
+	extractAddresses,
 	inferExtension,
 	isMSGError,
 } from '@src/core'
@@ -78,6 +84,200 @@ const MIME_TEXT_CHARSETS: ReadonlyArray<readonly [string, string, string, string
 	['iso-2022-jp', '7bit', '\x1b$B$3$s$K$A$O\x1b(B', 'こんにちは'],
 	['UTF-8', 'quoted-printable', 'Caf=C3=A9=\r\n!', 'Café!'],
 	['windows-1251', 'binary', '\xcf\xf0\xe8\xe2\xe5\xf2', 'Привет'],
+]
+
+// Each row reads [title, Content-Disposition value, expected filename parameter].
+const PARAMETER_RULES: ReadonlyArray<readonly [string, string, string | undefined]> = [
+	[
+		'reads an RFC 2231 extended value in its declared charset',
+		"attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf",
+		'résumé.pdf',
+	],
+	['reads a quoted value that holds a semicolon', 'attachment; filename="a;b.pdf"', 'a;b.pdf'],
+	[
+		'reads extended sections that split one character',
+		"attachment; filename*0*=UTF-8''r%C3; filename*1*=%A9sum%C3%A9.pdf",
+		'résumé.pdf',
+	],
+	[
+		'reads sections given out of order in index order',
+		"attachment; filename*1*=%A9sum%C3%A9.pdf; filename*0*=UTF-8''r%C3",
+		'résumé.pdf',
+	],
+	[
+		'joins plain quoted sections in index order',
+		'attachment; filename*0="a;"; filename*1="b.pdf"',
+		'a;b.pdf',
+	],
+	[
+		'keeps the sections before a gap in the indices',
+		'attachment; filename*0=one; filename*1=two; filename*3=four',
+		'onetwo',
+	],
+	[
+		'keeps section 0 beside the index 4294967296',
+		'attachment; filename*0=a; filename*4294967296=b',
+		'a',
+	],
+	['reads no value when no section 0 exists', 'attachment; filename*4294967296=b', undefined],
+	[
+		'prefers name* over a plain name given first',
+		"attachment; filename=plain.pdf; filename*=UTF-8''r%C3%A9.pdf",
+		'ré.pdf',
+	],
+	[
+		'prefers name* over a plain name given after it',
+		"attachment; filename*=UTF-8''r%C3%A9.pdf; filename=plain.pdf",
+		'ré.pdf',
+	],
+	[
+		'prefers sections over a plain name',
+		'attachment; filename=plain.pdf; filename*0=a; filename*1=b',
+		'ab',
+	],
+	[
+		'keeps the first of two duplicate plain values',
+		'attachment; filename=first.pdf; filename=second.pdf',
+		'first.pdf',
+	],
+	[
+		'keeps the first of two sections with one index',
+		'attachment; filename*0=a; filename*0=b; filename*1=c',
+		'ac',
+	],
+	[
+		'decodes an RFC 2047 word inside a quoted value',
+		'attachment; filename="=?UTF-8?B?csOpc3Vtw6kucGRm?="',
+		'résumé.pdf',
+	],
+	[
+		'drops the language of an extended value',
+		"attachment; filename*=UTF-8'en'r%C3%A9.pdf",
+		'ré.pdf',
+	],
+	[
+		'decodes an extended value in a single-byte charset',
+		"attachment; filename*=iso-8859-1''r%E9sum%E9.pdf",
+		'résumé.pdf',
+	],
+	[
+		'decodes in the inferred charset when the host refuses the declared one',
+		"attachment; filename*=x-unknown''r%E9sum%E9.pdf",
+		'résumé.pdf',
+	],
+	[
+		'decodes in the inferred charset when the value names none',
+		'attachment; filename*=r%C3%A9.pdf',
+		'ré.pdf',
+	],
+	[
+		'decodes in the inferred charset when the charset is empty',
+		"attachment; filename*=''r%C3%A9.pdf",
+		'ré.pdf',
+	],
+	[
+		'keeps the percent sign of a plain section literal',
+		"attachment; filename*0*=UTF-8''r%C3%A9; filename*1=100%.pdf",
+		'ré100%.pdf',
+	],
+	[
+		'keeps a hex escape of a plain section literal',
+		"attachment; filename*0*=UTF-8''r%C3%A9; filename*1=100%41.pdf",
+		'ré100%41.pdf',
+	],
+	[
+		'prefers name* over sections',
+		"attachment; filename*0=a; filename*=UTF-8''r%C3%A9.pdf; filename*1=b",
+		'ré.pdf',
+	],
+	[
+		'reads no charset when the value holds one quote',
+		"attachment; filename*=koi8-r'%C1.pdf",
+		"koi8-r'Á.pdf",
+	],
+	['keeps a malformed escape literal', "attachment; filename*=UTF-8''100%", '100%'],
+	['resolves the quoted pairs of a quoted value', 'attachment; filename="a\\"b.pdf"', 'a"b.pdf'],
+	['unquotes a quoted extended value', `attachment; filename*="UTF-8''r%C3%A9.pdf"`, 'ré.pdf'],
+]
+
+// Each row reads [title, text, separators, expected offsets].
+const SEPARATOR_RULES: ReadonlyArray<readonly [string, string, string, readonly number[]]> = [
+	['reports only the semicolons outside a quoted string', 'a; b="c;d"; e', ';', [1, 10]],
+	['reports nothing after an escaped quote inside a quoted string', 'a="x\\";y"; b', ';', [9]],
+	['reports nothing inside a nested comment', 'a (b (c;) d;) ; e', ';', [14]],
+	['reports nothing after an escaped parenthesis in a comment', '(a\\)b;);c', ';', [7]],
+	['reports nothing inside an angle-bracketed address', '<a;b@x>;c', ';', [7]],
+	[
+		'reports the delimiters of each top-level comment and no nested one',
+		'(a(b)c)d(e)',
+		'()',
+		[0, 6, 8, 10],
+	],
+	['reports the delimiters of a top-level quoted string', 'x"a,b"y', '",', [1, 5]],
+	['reports the brackets of an address and a stray closing bracket', 'a <b> c>', '<>', [2, 4, 7]],
+	['reports a stray closing parenthesis at the top level', 'a);b', ';)', [1, 2]],
+	['reads a quote inside a comment as text', '(a"b);c', ';', [5]],
+	['reads a parenthesis inside a quoted string as text', '"a(b";c', ';', [5]],
+	['reports nothing inside a quoted string that never closes', '"a;b', ';', []],
+	['reports nothing inside a comment that never closes', '(a;b', ';', []],
+	['reports nothing inside an angle bracket that never closes', '<a;b', ';', []],
+	['reports nothing for empty text', '', ';', []],
+]
+
+// Each row reads [title, address list, expected entries].
+const ADDRESS_RULES: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+	[
+		'splits two mailboxes when a quoted display name holds a comma',
+		'Team <team@example.test>, "Roe, Rick" <rick@example.test>',
+		['Team <team@example.test>', 'Roe, Rick <rick@example.test>'],
+	],
+	[
+		'reads the members of a group and drops its display name',
+		'Team: a@x.test, b@x.test;',
+		['a@x.test', 'b@x.test'],
+	],
+	['reads no entry from an empty group', 'undisclosed-recipients:;', []],
+	['reads one mailbox when a comment holds a comma', 'rick@x.test (Roe, Rick)', ['rick@x.test']],
+	['drops an obsolete route', '<@relay:rick@x.test>', ['rick@x.test']],
+	[
+		'drops a route of several domains',
+		'Rick <@a.test,@b.test:rick@x.test>',
+		['Rick <rick@x.test>'],
+	],
+	[
+		'reads one mailbox when an encoded display name decodes to a comma',
+		'=?UTF-8?Q?Roe=2C_Rick?= <r@x.test>',
+		['Roe, Rick <r@x.test>'],
+	],
+	[
+		'decodes an encoded word inside a quoted display name',
+		'"=?UTF-8?Q?R=C3=AFck?=" <r@x.test>',
+		['Rïck <r@x.test>'],
+	],
+	[
+		'resolves the quoted pairs of a display name',
+		'"Roe \\"R\\"" <r@x.test>',
+		['Roe "R" <r@x.test>'],
+	],
+	['drops the comment of a display name', 'Rick (work) <r@x.test>', ['Rick <r@x.test>']],
+	[
+		'reads an angle bracket inside a quoted display name as text',
+		'"a<b" <r@x.test>',
+		['a<b <r@x.test>'],
+	],
+	['keeps the quotes of a quoted local part', '"a b"@x.test', ['"a b"@x.test']],
+	[
+		'keeps groups and mailboxes in list order',
+		'a@x.test, G: b@x.test;, c@x.test',
+		['a@x.test', 'b@x.test', 'c@x.test'],
+	],
+	[
+		'reads the address to the end when an angle bracket never closes',
+		'Jane <j@x.test',
+		['Jane <j@x.test>'],
+	],
+	['reads no entry from empty list members', ' , ,', []],
+	['reads no entry from empty text', '', []],
 ]
 
 describe('readUTF16String', () => {
@@ -459,33 +659,175 @@ describe('inferExtension', () => {
 	})
 })
 
-describe('parseMIMEHeaders', () => {
-	it('parses multiple headers case-insensitively', () => {
-		const headers = parseMIMEHeaders('Subject: Hello\r\nFROM: alice@example.com\r\n')
+describe('extractMIMEHeaders', () => {
+	it('reads each header under its lowercase name', () => {
+		const headers = extractMIMEHeaders('Subject: Hello\r\nFROM: alice@example.com\r\n')
 		expect(headers.get('subject')?.value).toBe('Hello')
 		expect(headers.get('from')?.value).toBe('alice@example.com')
 	})
 
-	it('joins a folded continuation line onto the previous header', () => {
-		const headers = parseMIMEHeaders('Subject: Hello\r\n World\r\n')
+	it('unfolds a space-indented continuation by removing the line break alone', () => {
+		const headers = extractMIMEHeaders('Subject: Hello\r\n World\r\n')
 		expect(headers.get('subject')?.value).toBe('Hello World')
 	})
 
-	it('joins a tab-indented continuation line', () => {
-		const headers = parseMIMEHeaders('Subject: Hello\r\n\tWorld\r\n')
-		expect(headers.get('subject')?.value).toBe('Hello World')
+	it('keeps the tab that opens a continuation line', () => {
+		const headers = extractMIMEHeaders('Subject: Hello\r\n\tWorld\r\n')
+		expect(headers.get('subject')?.value).toBe('Hello\tWorld')
 	})
 
-	it('parses content-type parameters', () => {
-		const headers = parseMIMEHeaders('Content-Type: text/plain; charset="utf-8"\r\n')
+	it('unfolds a bare LF continuation across several lines', () => {
+		const headers = extractMIMEHeaders('Subject: one\n two\n  three\nX: y')
+		expect(headers.get('subject')?.value).toBe('one two  three')
+		expect(headers.get('x')?.value).toBe('y')
+	})
+
+	it('reads content-type parameters', () => {
+		const headers = extractMIMEHeaders('Content-Type: text/plain; charset="utf-8"\r\n')
 		const header = requireValue(headers.get('content-type'))
 		expect(header.value).toBe('text/plain')
 		expect(header.params.get('charset')).toBe('utf-8')
 	})
 
+	it('reads a folded content-disposition parameter list', () => {
+		const headers = extractMIMEHeaders(
+			'Content-Disposition: attachment;\r\n\tfilename="a;b.pdf"\r\n',
+		)
+		const header = requireValue(headers.get('content-disposition'))
+		expect(header.value).toBe('attachment')
+		expect(header.params.get('filename')).toBe('a;b.pdf')
+	})
+
+	it('keeps the whole value of a header that takes no parameters', () => {
+		const headers = extractMIMEHeaders('Subject: Minutes; draft two\r\nTo: a@x.test; b=c\r\n')
+		expect(headers.get('subject')).toStrictEqual({ value: 'Minutes; draft two', params: new Map() })
+		expect(headers.get('to')).toStrictEqual({ value: 'a@x.test; b=c', params: new Map() })
+	})
+
 	it('keeps only the first occurrence of a repeated header', () => {
-		const headers = parseMIMEHeaders('X-Test: first\r\nX-Test: second\r\n')
+		const headers = extractMIMEHeaders('X-Test: first\r\nX-Test: second\r\n')
 		expect(headers.get('x-test')?.value).toBe('first')
+	})
+
+	it('keeps the order of first occurrences', () => {
+		const headers = extractMIMEHeaders('B: 1\r\nA: 2\r\nB: 3\r\nC: 4')
+		expect(Array.from(headers.keys())).toEqual(['b', 'a', 'c'])
+	})
+
+	it('skips a line with no colon and a continuation with no field before it', () => {
+		const headers = extractMIMEHeaders(' Leading: x\r\nNo colon here\r\nSubject: s')
+		expect(Array.from(headers.keys())).toEqual(['subject'])
+	})
+
+	it('trims the name and the value', () => {
+		const headers = extractMIMEHeaders('Subject :  padded  \r\n')
+		expect(headers.get('subject')?.value).toBe('padded')
+	})
+
+	it('returns an empty map for empty text', () => {
+		expect(extractMIMEHeaders('').size).toBe(0)
+	})
+})
+
+describe('extractMIMEHeader', () => {
+	it.each(PARAMETER_RULES)('extracts the filename parameter as it %s', (_title, text, expected) => {
+		expect(extractMIMEHeader(text).params.get('filename')).toBe(expected)
+	})
+
+	it('reads the value before the first top-level semicolon, without its comments', () => {
+		expect(extractMIMEHeader('text/plain (body text); charset=utf-8').value).toBe('text/plain')
+	})
+
+	it('removes a comment from a parameter value, as RFC 2045 § 5.1 reads it', () => {
+		const header = extractMIMEHeader('text/plain; charset=us-ascii (Plain text)')
+		expect(header.params.get('charset')).toBe('us-ascii')
+	})
+
+	it('lowercases a parameter name and skips a segment with no name or no equals sign', () => {
+		const header = extractMIMEHeader('text/plain; junk; =x; CHARSET=utf-8')
+		expect(Array.from(header.params)).toEqual([['charset', 'utf-8']])
+	})
+
+	it('keeps a section name whose index has a leading zero as a parameter of its own', () => {
+		const header = extractMIMEHeader('attachment; filename*01=x')
+		expect(Array.from(header.params)).toEqual([['filename*01', 'x']])
+	})
+
+	it('reads the rest of the value as one quoted string when a quote never closes', () => {
+		const header = extractMIMEHeader('attachment; filename="a;b.pdf; size=3')
+		expect(header.value).toBe('attachment')
+		expect(Array.from(header.params)).toEqual([['filename', '"a;b.pdf; size=3']])
+	})
+
+	it('returns an empty value and no parameters for empty text', () => {
+		expect(extractMIMEHeader('')).toStrictEqual({ value: '', params: new Map() })
+	})
+})
+
+describe('scanSeparators', () => {
+	it.each(SEPARATOR_RULES)(
+		'scans structured text as it %s',
+		(_title, text, separators, expected) => {
+			expect(scanSeparators(text, separators)).toEqual(expected)
+		},
+	)
+})
+
+describe('removeComments', () => {
+	it.each([
+		['text/plain (Plain text)', 'text/plain'],
+		['John (middle) Doe', 'John Doe'],
+		['a(b)c', 'a c'],
+		['(a (b) c)x', 'x'],
+		['(a \\) b)x', 'x'],
+		['"a (b)" c', '"a (b)" c'],
+		['<a(b)@x>', '<a(b)@x>'],
+		['Jane (x', 'Jane (x'],
+		['  plain  ', 'plain'],
+		['', ''],
+	])('reads %j as %j', (text, expected) => {
+		expect(removeComments(text)).toBe(expected)
+	})
+})
+
+describe('unquoteText', () => {
+	it.each([
+		['"Roe, Rick"', 'Roe, Rick'],
+		['"a \\"b\\""', 'a "b"'],
+		['"a\\\\b"', 'a\\b'],
+		['"Roe" Rick', 'Roe Rick'],
+		['a\\b', 'a\\b'],
+		['(a"b)', '(a"b)'],
+		['"abc', '"abc'],
+		['"a"b"c', 'ab"c'],
+		['', ''],
+	])('reads %j as %j', (text, expected) => {
+		expect(unquoteText(text)).toBe(expected)
+	})
+})
+
+describe('decodePercentEncoding', () => {
+	it.each([
+		['r%C3%A9sum%c3%a9', [0x72, 0xc3, 0xa9, 0x73, 0x75, 0x6d, 0xc3, 0xa9]],
+		['100%', [0x31, 0x30, 0x30, 0x25]],
+		['%4', [0x25, 0x34]],
+		['%G1', [0x25, 0x47, 0x31]],
+		['%%41', [0x25, 0x41]],
+		['é%41', [0xc3, 0xa9, 0x41]],
+		['', []],
+	])('decodes %j to its bytes', (text, expected) => {
+		expect(Array.from(decodePercentEncoding(text))).toEqual(expected)
+	})
+
+	it('encodes a lone surrogate as U+FFFD, where encodeUTF8 refuses the text', () => {
+		expect(encodeUTF8('\ud800%41')).toBeUndefined()
+		expect(Array.from(decodePercentEncoding('\ud800%41'))).toEqual([0xef, 0xbf, 0xbd, 0x41])
+	})
+})
+
+describe('extractAddresses', () => {
+	it.each(ADDRESS_RULES)('extracts an address list as it %s', (_title, value, expected) => {
+		expect(extractAddresses(value)).toEqual(expected)
 	})
 })
 
@@ -595,6 +937,22 @@ describe('decodeMIMEWords', () => {
 
 	it('decodes a malformed Base64 word without throwing', () => {
 		expect(decodeMIMEWords('=?UTF-8?B?SGV!sbG8?=')).toBe('Hello')
+	})
+
+	it('decodes a character that two adjacent Base64 words split', () => {
+		expect(decodeMIMEWords('=?UTF-8?B?ww==?= =?UTF-8?B?qQ==?=')).toBe('é')
+	})
+
+	it('decodes a character that two adjacent Q words split, grouping charsets in any case', () => {
+		expect(decodeMIMEWords('=?UTF-8?Q?=C3?=\r\n =?utf-8?Q?=A9?=')).toBe('é')
+	})
+
+	it('decodes adjacent words of different charsets each in its own charset', () => {
+		expect(decodeMIMEWords('=?iso-8859-1?Q?=E9?= =?UTF-8?Q?=C3=A9?=')).toBe('éé')
+	})
+
+	it('drops an RFC 2231 language suffix from a word charset', () => {
+		expect(decodeMIMEWords('=?UTF-8*en?Q?Caf=C3=A9?=')).toBe('Café')
 	})
 })
 

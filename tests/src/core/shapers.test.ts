@@ -546,6 +546,26 @@ describe('extractMessage', () => {
 		expect(message.text).toBe('Body text')
 	})
 
+	it('joins several From mailboxes with a comma and a space', () => {
+		const raw = buildEml([['From', '"Roe, Rick" <rick@x.test>, jane@x.test (Jane)']], 'Body')
+		expect(extractMessage(parseMIMEPart(raw)).from).toBe('Roe, Rick <rick@x.test>, jane@x.test')
+	})
+
+	it('reads one recipient per mailbox from To and Cc lists with groups and comments', () => {
+		const raw = buildEml(
+			[
+				['To', 'Team: a@x.test, "B, Bee" <b@x.test>;, c@x.test (C, Cee)'],
+				['Cc', 'undisclosed-recipients:;'],
+				['Subject', '=?UTF-8?B?ww==?= =?UTF-8?B?qQ==?=; draft'],
+			],
+			'Body',
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.to).toEqual(['a@x.test', 'B, Bee <b@x.test>', 'c@x.test'])
+		expect(message.cc).toEqual([])
+		expect(message.subject).toBe('é; draft')
+	})
+
 	it('leaves date undefined when the Date header is absent', () => {
 		const raw = buildEml([['Content-Type', 'text/plain']], 'no date here')
 		const message = extractMessage(parseMIMEPart(raw))

@@ -7,6 +7,7 @@ import {
 	EML_MIME_TYPES,
 	FALLBACK_CHARSET,
 	MIME_EXTENSIONS,
+	MIME_PARAMETER_HEADERS,
 	MSG_EXTENSIONS,
 	MSG_FILE_HEADER,
 	MSG_MIME_TYPES,
@@ -365,46 +366,286 @@ export function detectFormat(
 }
 
 /**
- * Parses an RFC 2822 / MIME header block, folding continuation lines.
+ * Scans structured header text for the offsets of each separator character that sits outside a
+ * quoted string, a comment, and an angle-bracketed address.
  *
- * @param text - Raw header text
- * @returns Map of parsed header objects
+ * @remarks
+ * A backslash escapes the next character inside a quoted string or a comment, and comments nest
+ * (RFC 5322 § 3.2). A separator that opens or closes one of those constructs at the top level
+ * counts as outside it, so a scan for `(` and `)` reports each top-level comment's delimiters. A
+ * construct that never closes runs to the end of the text, and no separator inside it is
+ * reported. The scan reads each character once.
+ *
+ * @param text - Structured header text, such as a `Content-Type` value or an address list
+ * @param separators - The characters to report, such as `';'` or `',:;'`
+ * @returns The offsets of the reported characters, in ascending order
+ *
+ * @example
+ * ```ts
+ * scanSeparators('a; b="c;d"; e', ';') // [1, 10]
+ * ```
  */
-export function parseMIMEHeaders(text: string): ReadonlyMap<string, MIMEHeader> {
-	const initial: ReadonlyArray<{ readonly name: string; readonly parts: readonly string[] }> = []
-	const raw = text.split(/\r\n|\n/).reduce((headers, line) => {
-		if (line === '') return headers
-		const last = headers.at(-1)
-		if ((line.startsWith(' ') || line.startsWith('\t')) && last !== undefined) {
-			const folded = { name: last.name, parts: [...last.parts, line.trim()] }
-			return [...headers.slice(0, -1), folded]
+export function scanSeparators(text: string, separators: string): readonly number[] {
+	const marks = new Uint8Array(text.length)
+	let quoted = false
+	let escaped = false
+	let angled = false
+	let depth = 0
+	for (let index = 0; index < text.length; index++) {
+		const character = text.charAt(index)
+		const before = !quoted && !escaped && !angled && depth === 0
+		if (escaped) {
+			escaped = false
+		} else if (quoted) {
+			escaped = character === '\\'
+			quoted = character !== '"'
+		} else if (depth > 0) {
+			escaped = character === '\\'
+			depth += character === '(' ? 1 : character === ')' ? -1 : 0
+		} else if (character === '"') {
+			quoted = true
+		} else if (character === '(') {
+			depth = 1
+		} else if (angled) {
+			angled = character !== '>'
+		} else {
+			angled = character === '<'
 		}
-		const colon = line.indexOf(':')
-		if (colon === -1) return headers
-		const header = {
-			name: line.slice(0, colon).trim().toLowerCase(),
-			parts: [line.slice(colon + 1).trim()],
-		}
-		return [...headers, header]
-	}, initial)
-	const unique = raw.filter(
-		(header, index) => raw.findIndex((candidate) => candidate.name === header.name) === index,
-	)
-	const entries = unique.map(({ name, parts }) => {
-		const segments = parts.join(' ').split(';')
-		const params = segments.slice(1).flatMap((part) => {
-			const segment = part.trim()
-			const equal = segment.indexOf('=')
-			if (equal === -1) return []
-			const key = segment.slice(0, equal).trim().toLowerCase()
-			const value = segment.slice(equal + 1).trim()
-			const quoted = value.startsWith('"') && value.endsWith('"')
-			const unquoted = quoted ? value.slice(1, -1) : value
-			return [[key, unquoted] as const]
-		})
-		return [name, { value: (segments[0] ?? '').trim(), params: new Map(params) }] as const
+		const after = !quoted && !escaped && !angled && depth === 0
+		marks[index] = (before || after) && separators.includes(character) ? 1 : 0
+	}
+	return Array.from(marks.keys()).filter((index) => marks[index] === 1)
+}
+
+/**
+ * Removes each closed top-level comment from structured header text, reading a comment and the
+ * whitespace around it as one space (RFC 5322 § 3.2.2), and trims the result.
+ *
+ * @remarks
+ * Comments nest and can hold quoted pairs. A parenthesis inside a quoted string or an
+ * angle-bracketed address is text. A comment that never closes stays in the text, so no
+ * character of a malformed value is lost.
+ *
+ * @param text - Structured header text
+ * @returns The text without its comments
+ *
+ * @example
+ * ```ts
+ * removeComments('text/plain (Plain text)') // 'text/plain'
+ * removeComments('John (middle) Doe') // 'John Doe'
+ * ```
+ */
+export function removeComments(text: string): string {
+	const marks = scanSeparators(text, '()')
+	const cuts = marks.flatMap((offset, index) => {
+		const close = marks[index + 1]
+		return text.charAt(offset) === '(' && close !== undefined ? [offset, close + 1] : []
 	})
-	return new Map(entries)
+	const bounds = [0, ...cuts, text.length]
+	return Array.from({ length: cuts.length / 2 + 1 }, (_, index) =>
+		text.slice(bounds[index * 2], bounds[index * 2 + 1]).trim(),
+	)
+		.filter((piece) => piece.length > 0)
+		.join(' ')
+}
+
+/**
+ * Unquotes each closed top-level quoted string in structured header text, removing its
+ * delimiting quotes and resolving its quoted pairs (RFC 5322 § 3.2.4).
+ *
+ * @remarks
+ * Text outside quoted strings is kept as it is. A quote inside a comment or an angle-bracketed
+ * address is text. A quoted string that never closes stays in the text with its opening quote,
+ * so no character of a malformed value is lost.
+ *
+ * @param text - Structured header text
+ * @returns The text with its quoted strings unquoted
+ *
+ * @example
+ * ```ts
+ * unquoteText('"Roe, Rick"') // 'Roe, Rick'
+ * unquoteText('"a \\"b\\""') // 'a "b"'
+ * ```
+ */
+export function unquoteText(text: string): string {
+	const marks = scanSeparators(text, '"')
+	const bounds = [-1, ...marks.slice(0, marks.length - (marks.length % 2)), text.length]
+	return bounds
+		.slice(1)
+		.map((end, index) => {
+			const piece = text.slice((bounds[index] ?? -1) + 1, end)
+			return index % 2 === 1 ? piece.replace(/\\([\s\S])/g, '$1') : piece
+		})
+		.join('')
+}
+
+/**
+ * Returns the UTF-8 bytes of a text with each `%XX` escape decoded to the byte it names, as an
+ * RFC 2231 extended parameter value carries them.
+ *
+ * @remarks
+ * The hex digits read in either case. A `%` that two hex digits do not follow stays a literal
+ * `%`. A lone surrogate encodes as U+FFFD, as the host `TextEncoder` writes it, where
+ * `encodeUTF8` from `@orkestrel/codec` refuses the text, so the decode never fails.
+ *
+ * @param text - The percent-encoded text
+ * @returns The decoded bytes
+ *
+ * @example
+ * ```ts
+ * decodePercentEncoding('r%C3%A9sum%c3%a9') // the UTF-8 bytes of 'résumé'
+ * decodePercentEncoding('100%') // the bytes of '100%'
+ * ```
+ */
+export function decodePercentEncoding(text: string): Uint8Array {
+	const source = new TextEncoder().encode(text)
+	const decoded = new Uint8Array(source.length)
+	let written = 0
+	let skip = 0
+	for (let index = 0; index < source.length; index++) {
+		if (index < skip) continue
+		const pair =
+			source[index] === 0x25
+				? String.fromCharCode(source[index + 1] ?? 0, source[index + 2] ?? 0)
+				: ''
+		const escape = /^[0-9A-Fa-f]{2}$/.test(pair)
+		decoded[written] = escape ? Number.parseInt(pair, 16) : (source[index] ?? 0)
+		written++
+		skip = escape ? index + 3 : skip
+	}
+	return decoded.slice(0, written)
+}
+
+/**
+ * Extracts the value and the parameters of a MIME header that carries a parameter list, such as
+ * `Content-Type` or `Content-Disposition` (RFC 2045 § 5.1, RFC 2183).
+ *
+ * @remarks
+ * The value is the text before the first top-level `;`, with its comments removed. Each later
+ * segment splits at its first `=` into a lowercase name and a value with its comments removed and
+ * its quoted strings unquoted; a segment with no `=` or no name is skipped. RFC 2231 parameters
+ * assemble under their plain name: `name*` and the sections `name*0`, `name*1`, and onward, each
+ * with an optional trailing `*`, read from section 0 in index order and stop at the first missing
+ * index. A section that ends in `*` is percent-decoded, and the first one names its charset before
+ * its first `'` and a language after it, which is dropped. The section bytes concatenate and
+ * decode once in that charset, falling back to {@link inferCharset}, so a character split across
+ * sections survives. An RFC 2231 value wins over a plain one of the same name, `name*` wins over
+ * sections, the first of two
+ * duplicates wins, and a plain value decodes its RFC 2047 encoded words through
+ * {@link decodeMIMEWords}. A malformed parameter never throws.
+ *
+ * @param text - The header value, without its name
+ * @returns The value and its parameter map, keyed by lowercase name
+ *
+ * @example
+ * ```ts
+ * const header = extractMIMEHeader("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf")
+ * header.value // 'attachment'
+ * header.params.get('filename') // 'résumé.pdf'
+ * ```
+ */
+export function extractMIMEHeader(text: string): MIMEHeader {
+	const marks = scanSeparators(text, ';')
+	const segments = [-1, ...marks].map((start, index) =>
+		text.slice(start + 1, marks[index] ?? text.length),
+	)
+	const fields = segments.slice(1).flatMap((segment) => {
+		const equal = segment.indexOf('=')
+		const name = segment.slice(0, equal).trim().toLowerCase()
+		if (equal === -1 || name === '') return []
+		const extended = name.endsWith('*')
+		const stem = extended ? name.slice(0, -1) : name
+		const star = stem.lastIndexOf('*')
+		const digits = stem.slice(star + 1)
+		const indexed = star !== -1 && /^(?:0|[1-9]\d*)$/.test(digits)
+		return [
+			{
+				base: indexed ? stem.slice(0, star) : stem,
+				index: indexed ? Number(digits) : undefined,
+				extended,
+				text: unquoteText(removeComments(segment.slice(equal + 1))),
+			},
+		]
+	})
+	const params = Array.from(Map.groupBy(fields, (field) => field.base)).flatMap(([base, group]) => {
+		const plain = group.find((field) => field.index === undefined && !field.extended)
+		const whole = group.find((field) => field.index === undefined && field.extended)
+		// Reversed, so the first of two sections with one index is the one the map keeps.
+		const indexed = Array.from(
+			new Map(
+				group
+					.flatMap((field) => (field.index === undefined ? [] : [[field.index, field] as const]))
+					.toReversed(),
+			),
+		).sort(([left], [right]) => left - right)
+		const gap = indexed.findIndex(([index], position) => index !== position)
+		const sections = indexed.slice(0, gap === -1 ? indexed.length : gap).map(([, field]) => field)
+		const encoded = whole === undefined ? sections : [whole]
+		if (encoded.length === 0) {
+			return plain === undefined ? [] : [[base, decodeMIMEWords(plain.text)] as const]
+		}
+		if (!encoded.some((field) => field.extended)) {
+			return [[base, decodeMIMEWords(encoded.map((field) => field.text).join(''))] as const]
+		}
+		const [lead] = encoded
+		const head = lead?.extended === true ? lead.text : ''
+		const quote = head.indexOf("'")
+		const close = head.indexOf("'", quote + 1)
+		const charset = quote === -1 || close === -1 ? undefined : head.slice(0, quote)
+		const bytes = encoded.flatMap((field, position) => {
+			const data =
+				position === 0 && charset !== undefined ? field.text.slice(close + 1) : field.text
+			// A plain section's `%` is a literal character, so it is escaped before the decode.
+			return Array.from(decodePercentEncoding(field.extended ? data : data.replaceAll('%', '%25')))
+		})
+		return [[base, decodeMIMEText(Uint8Array.from(bytes), '8bit', charset)] as const]
+	})
+	return { value: removeComments(segments[0] ?? ''), params: new Map(params) }
+}
+
+/**
+ * Extracts the fields of an RFC 5322 header block into a map keyed by lowercase name, keeping
+ * the first occurrence of a repeated name.
+ *
+ * @remarks
+ * A line opening with a space or a tab continues the field before it, and unfolding removes the
+ * line break alone (RFC 5322 § 2.2.3), so a folded value keeps the whitespace that opened its
+ * continuation. A line with no `:`, and a continuation with no field before it, is skipped. Each
+ * value is trimmed. The names {@link MIME_PARAMETER_HEADERS} lists read through
+ * {@link extractMIMEHeader}; every other field keeps its whole value and an empty parameter map.
+ * The walk reads each line once.
+ *
+ * @param text - The header block, lines separated by CRLF or LF
+ * @returns The header map
+ *
+ * @example
+ * ```ts
+ * const headers = extractMIMEHeaders('Subject: Minutes; draft two\r\nContent-Type: text/plain;\r\n charset=utf-8')
+ * headers.get('subject')?.value // 'Minutes; draft two'
+ * headers.get('content-type')?.params.get('charset') // 'utf-8'
+ * ```
+ */
+export function extractMIMEHeaders(text: string): ReadonlyMap<string, MIMEHeader> {
+	const fields = text
+		.replace(/\r?\n(?=[ \t])/g, '')
+		.split(/\r?\n/)
+		.flatMap((line) => {
+			const colon = line.indexOf(':')
+			if (colon === -1 || line.startsWith(' ') || line.startsWith('\t')) return []
+			return [[line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim()] as const]
+		})
+	// Reversed, so each name maps to the index of its first occurrence.
+	const first = new Map(fields.map(([name], index) => [name, index] as const).toReversed())
+	return new Map(
+		fields
+			.filter(([name], index) => first.get(name) === index)
+			.map(([name, value]) => [
+				name,
+				MIME_PARAMETER_HEADERS.includes(name)
+					? extractMIMEHeader(value)
+					: { value, params: new Map<string, string>() },
+			]),
+	)
 }
 
 /**
@@ -462,8 +703,11 @@ export function decodeMIMEText(
  * Base64 (`B`) and quoted-printable (`Q`) forms alike.
  *
  * @remarks
- * Each word decodes through {@link decodeMIMEText}: in its own charset when the host supports it,
- * and in the charset {@link inferCharset} answers otherwise.
+ * The whitespace between two adjacent encoded words is dropped (RFC 2047 § 6.2). The decoded
+ * bytes of adjacent words that share a charset concatenate and decode once through
+ * {@link decodeMIMEText}, so a character split across two words survives: in that charset when
+ * the host supports it, and in the charset {@link inferCharset} answers otherwise. An RFC 2231
+ * language suffix on the charset, such as `UTF-8*en`, is dropped.
  *
  * @param text - Header value string potentially containing encoded words
  * @returns Decoded string
@@ -474,18 +718,30 @@ export function decodeMIMEText(
  * ```
  */
 export function decodeMIMEWords(text: string): string {
-	// RFC 2047 6.2: linear whitespace between two adjacent encoded-words is
-	// part of the encoding, not content — drop it before decoding.
-	const collapsed = text.replace(
-		/(=\?[^?]+\?[BbQq]\?[^?]*\?=)[ \t\r\n]+(?==\?[^?]+\?[BbQq]\?[^?]*\?=)/g,
-		'$1',
-	)
-	return collapsed.replace(
-		/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g,
-		(_match, charset: string, enc: string, encoded: string) => {
-			const base64 = enc.toUpperCase() === 'B'
-			const bytes = new TextEncoder().encode(base64 ? encoded : encoded.replace(/_/g, ' '))
-			return decodeMIMEText(bytes, base64 ? 'base64' : 'quoted-printable', charset)
+	return text.replace(
+		/=\?[^?]+\?[BbQq]\?[^?]*\?=(?:[ \t\r\n]+=\?[^?]+\?[BbQq]\?[^?]*\?=)*/g,
+		(run: string) => {
+			const words = Array.from(
+				run.matchAll(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g),
+				([, label = '', form = '', encoded = '']) => {
+					const base64 = form.toUpperCase() === 'B'
+					const bytes = new TextEncoder().encode(base64 ? encoded : encoded.replaceAll('_', ' '))
+					return {
+						charset: (label.split('*')[0] ?? '').toLowerCase(),
+						bytes: decodeMIMEEncoding(bytes, base64 ? 'base64' : 'quoted-printable'),
+					}
+				},
+			)
+			const starts = words.flatMap((word, index) =>
+				index === 0 || words[index - 1]?.charset !== word.charset ? [index] : [],
+			)
+			return starts
+				.map((start, position) => {
+					const group = words.slice(start, starts[position + 1] ?? words.length)
+					const bytes = Uint8Array.from(group.flatMap((word) => Array.from(word.bytes)))
+					return decodeMIMEText(bytes, '8bit', group[0]?.charset)
+				})
+				.join('')
 		},
 	)
 }
@@ -504,6 +760,47 @@ export function formatEmailAddress(name: string | undefined, email: string | und
 	if (n.length > 0 && e.length > 0) return `${n} <${e}>`
 	if (n.length > 0) return n
 	return e
+}
+
+/**
+ * Extracts the mailboxes of an RFC 5322 address list, such as a `To` or `Cc` value, each
+ * rendered through `formatEmailAddress`.
+ *
+ * @remarks
+ * The list splits at its top-level `,`, `:`, and `;` marks (RFC 5322 § 3.4): a `:` ends a group's
+ * display name, which is dropped, a `;` ends the group, and a `,` separates mailboxes. A mailbox
+ * with a top-level `<` reads the text before it as the display name and the text inside the angle
+ * brackets as the address, dropping an obsolete route such as `@relay:` (RFC 5322 § 4.4); a
+ * mailbox without one is the address alone. Comments are removed, the display name is unquoted,
+ * and its RFC 2047 encoded words decode after the split, so a comma inside a quoted name, a
+ * comment, or an encoded word never splits a mailbox. An empty entry is dropped.
+ *
+ * @param value - The address list, such as a `To` header value
+ * @returns One rendered entry per mailbox, in list order
+ *
+ * @example
+ * ```ts
+ * extractAddresses('Team <team@example.test>, "Roe, Rick" <rick@example.test>')
+ * // ['Team <team@example.test>', 'Roe, Rick <rick@example.test>']
+ * extractAddresses('undisclosed-recipients:;') // []
+ * ```
+ */
+export function extractAddresses(value: string): readonly string[] {
+	const marks = scanSeparators(value, ',:;')
+	return [-1, ...marks].flatMap((start, index) => {
+		const end = marks[index] ?? value.length
+		if (value.charAt(end) === ':') return []
+		const mailbox = value.slice(start + 1, end)
+		const angles = scanSeparators(mailbox, '<>')
+		const open = angles.find((offset) => mailbox.charAt(offset) === '<')
+		const close = open === undefined ? undefined : angles.find((offset) => offset > open)
+		const name =
+			open === undefined ? '' : decodeMIMEWords(unquoteText(removeComments(mailbox.slice(0, open))))
+		const address = removeComments(open === undefined ? mailbox : mailbox.slice(open + 1, close))
+		const route = address.startsWith('@') ? (scanSeparators(address, ':')[0] ?? -1) : -1
+		const rendered = formatEmailAddress(name, address.slice(route + 1))
+		return rendered.length === 0 ? [] : [rendered]
+	})
 }
 
 // === Attachment Helpers
