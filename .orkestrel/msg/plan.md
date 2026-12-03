@@ -172,6 +172,13 @@ None recorded.
   - The 50225 → `iso-2022-kr` entry in `MSG_CODEPAGES` stays: Windows code page 50225 is ISO 2022 Korean, the Encoding Standard maps `iso-2022-kr` to the replacement encoding, which `TextDecoder` refuses, so the entry reaches the `FALLBACK_CHARSET` branch of `resolveCodepage` without a stub.
   - Merge: the conflicts in five files resolved by hand, the guide's constants table by `tmp/probes/resolve-guide.ts`, and the `FALLBACK_ATTACHMENT_NAME` guide row set to U3's summary. Gates on df712be: `format:check`, `lint:check`, `check`, `test:src`, `test:setup`, `test:guides`, `test:tree`, `test:policy`, and `test:config` exit 0 (`tmp/lane/orch-*.log`).
   - U8 carries a Shapers sentence on the `html` source order (`bodyHTML`, binary PidTagHtml, RTF) and Tests-list entries for the RTF and codepage tests and `rtf.md`.
+- Accepted: U4 (4a768a2, from worktree commit d1e3e2a on b21b6de). Red at d4b691f and green on 4a768a2: `msgInMsg.msg` read one message, a hidden attachment read no attachment, `PidTagAttachContentId` set no `id`, a `PT_STRING8` value in codepage 1251 read `'Ïðèâåò'`, and `appointmentStart` (0x820D) read `undefined`; each reads its value. 10 `mutate.js` probes each fail a test.
+  - Growth from N to 4N at N=4000: d4b691f reads attachments +82.2% and recipients +76.4% over 4 times N; 4a768a2 reads −26.7% and −19.3%. The `.msg` parse reads 9.04 ms against 17.37 ms and the burn 7.40 ms against 8.92 ms (20 rounds, `tmp/lane/u4-wt/`).
+  - The R10 named-property row passes. At N=2000 the 4N reading sits 12.5% above 4 times N, inside its spread of 18.6% (2 × 1.17 ms over the 12.61 ms median); at N=8000 it sits 6.9% below.
+  - Rulings: an embedding attachment takes the first non-empty name of `fileName`, `fileNameShort`, `${subject}.msg`, `${display name}.msg`, and `FALLBACK_ATTACHMENT_NAME`, matching U3's `${subject}.eml`. An attachment embeds a message only when it holds the `3701000D` storage and `PidTagAttachMethod` is 5, so an afStorage (6) attachment reaches `attachments` as its burned storage. An attachment with no data stream reaches `attachments` with zero bytes. A `PT_STRING8` value decodes in `options.encoding`, then the storage's `messageCodepage`, then its embedder's label. A string-named entry the file supplies is not recorded. An embedded message's property stream header reads 24 bytes, which keeps its properties when `nextRecipientId` is 0.
+  - Gates on 4a768a2: `format:check`, `lint:check`, `check`, `test:src` (561), `test:setup` (64), `test:guides` (31), `test:tree` (5), and `test:policy` (188, 1 skipped) exit 0 (`tmp/lane/u4-gates-*.journal`); `test:config` waits in the lane queue.
+  - U8 carries the sentences U4 makes false: `types.ts` lines 77–78 (`MSGNameIdEntry` `named` and `name`), 144 (`embedded`), 148 (`folder`), 423 (the `MSGOptions.encoding` default), and 452–453 (`MSGInterface.attachment`); `MSGFieldData` and its `guides/msg.md` row, which lack `attachMethod`; `constants.ts` lines 546–547 (`FALLBACK_CHARSET`) and 552–555 (`FALLBACK_ATTACHMENT_NAME`) with `guides/msg.md:138`; and `guides/msg.md` lines 53 (`Object.assign`) and 381 (`attachment(index)`).
+  - The falsify round examines the `html` of the message `msgInMsg.msg` embeds, which reads as text rather than markup.
 - The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U4 and the html 0.0.21 release, and U7 reads the build after U9.
 
 ## Sequence
@@ -183,4 +190,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, and U5 are accepted (§ State). Next action: dispatch U4 from `tmp/units/u4-msg-brief.md`.
+Step 1 is done. U0, U6, U1, U2, U3, U4, and U5 are accepted (§ State). Next action: U9-0, after html 0.0.21 publishes; U9, U7 on the build after U9, and U8 follow in that order.

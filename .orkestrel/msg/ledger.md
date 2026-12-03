@@ -16,3 +16,4 @@
 | 2026-12-03 | U3: R5 and R6 for `.eml`, enclosed messages and inline parts | opus, Claude Opus 5.5, objective lane | 89eee88 |
 | 2026-12-03 | HTML layer follows html's design rulings: `title`, `head`, the depth prune, and the renamed exports | Orchestrator, Claude Opus 5.5 | html ea2b817, this plan |
 | 2026-12-03 | U5: R7 `.msg` HTML body from binary PidTagHtml and compressed RTF | opus, Claude Opus 5.5, objective lane | df712be |
+| 2026-12-03 | U4: R5, R6, R8, R10, and R14 for `.msg`: embedded messages, every attachment, codepages, linear cost, and the named-property kind bit | opus, Claude Opus 5.5, objective lane | 4a768a2 |
