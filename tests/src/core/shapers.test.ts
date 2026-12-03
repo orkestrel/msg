@@ -24,6 +24,7 @@ import {
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, buildEml, readPayload, readByte } from '../../setup.js'
+import { buildCompressedRTF } from '../../setupServer.js'
 
 // A forwarded message: its subject is an RFC 2047 encoded word, and it carries its own attachment.
 const ENCLOSED_MESSAGE =
@@ -127,6 +128,73 @@ const UNNAMED_LEAVES: readonly string[] = [
 const LITERAL_WORD_NAMES: ReadonlyArray<readonly [string, string]> = [
 	['filename', "Content-Disposition: attachment; filename*=UTF-8''%3D%3Futf-8%3FQ%3Fx%3F%3D.txt"],
 	['name', "Content-Type: application/pdf; name*=UTF-8''%3D%3Futf-8%3FQ%3Fx%3F%3D.txt"],
+]
+
+// `<p>Привет</p>` encoded in windows-1251.
+const RTF_CYRILLIC_HTML = Uint8Array.from([
+	0x3c, 0x70, 0x3e, 0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, 0x3c, 0x2f, 0x70, 0x3e,
+])
+
+const RTF_HTML_BODY = buildCompressedRTF(
+	new TextEncoder().encode('{\\rtf1\\ansi\\fromhtml1 {\\*\\htmltag <p>}rtf{\\*\\htmltag </p>}}'),
+)
+
+const RTF_CORRUPT_BODY = Uint8Array.from(RTF_HTML_BODY, (byte, index) =>
+	index === 20 ? byte ^ 0x01 : byte,
+)
+
+// Each row reads [case, message fields, expected html].
+const MSG_HTML_SOURCES: ReadonlyArray<readonly [string, MSGFieldData, string]> = [
+	[
+		'the string PidTagHtml ahead of the binary one and the RTF body',
+		{
+			category: 'msg',
+			bodyHTML: '<p>string</p>',
+			html: RTF_CYRILLIC_HTML,
+			internetCodepage: 1251,
+			compressedRTF: RTF_HTML_BODY,
+		},
+		'<p>string</p>',
+	],
+	[
+		'the binary PidTagHtml in the internet codepage ahead of the RTF body',
+		{
+			category: 'msg',
+			html: RTF_CYRILLIC_HTML,
+			internetCodepage: 1251,
+			compressedRTF: RTF_HTML_BODY,
+		},
+		'<p>Привет</p>',
+	],
+	[
+		'the binary PidTagHtml as windows-1252 without an internet codepage',
+		{ category: 'msg', html: RTF_CYRILLIC_HTML },
+		'<p>Ïðèâåò</p>',
+	],
+	[
+		'the HTML the RTF body encapsulates when no PidTagHtml is present',
+		{ category: 'msg', compressedRTF: RTF_HTML_BODY, internetCodepage: 1251 },
+		'<p>rtf</p>',
+	],
+	[
+		'an empty html for an RTF body that fails its CRC',
+		{ category: 'msg', compressedRTF: RTF_CORRUPT_BODY },
+		'',
+	],
+	[
+		'an empty html for an RTF body that encapsulates no HTML',
+		{
+			category: 'msg',
+			compressedRTF: buildCompressedRTF(new TextEncoder().encode('{\\rtf1\\fromtext x}')),
+		},
+		'',
+	],
+	[
+		'an empty html for an RTF body shorter than its header',
+		{ category: 'msg', compressedRTF: new Uint8Array(3) },
+		'',
+	],
+	['an empty html for a message with no HTML source', { category: 'msg' }, ''],
 ]
 
 // burnCFB reconstitutes a CFB (Compound Binary File) from a flat list of
@@ -996,5 +1064,16 @@ describe('extractMessageFromMSG', () => {
 		})
 
 		expect(message.attachments).toEqual([])
+	})
+
+	it.each(MSG_HTML_SOURCES)('reads %s', (_, fields, html) => {
+		const message = extractMessageFromMSG({
+			parse: () => fields,
+			attachment: () => {
+				throw new Error('no attachments')
+			},
+		})
+
+		expect(message.html).toBe(html)
 	})
 })

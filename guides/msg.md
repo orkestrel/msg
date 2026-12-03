@@ -118,6 +118,12 @@ The CFB layout offsets and sizes, the MSG/EML sniffing tables, the MAPI field na
 | `MSG_MAPI_RECIPIENT_BCC`            | const | `3`                                                          | Names the MAPI recipient-type value mapping to `MSGRecipientRole` `'bcc'` (`3`).                                                                                              |
 | `MSG_PIDLIDS`                       | const | `Readonly<Record<string, Readonly<Record<number, string>>>>` | Maps a named-property set GUID to its long-ID-to-field-name table.                                                                                                            |
 | `UTF16LE_DECODER`                   | const | `TextDecoder`                                                | Holds the host's non-fatal UTF-16LE decoder, which `readUTF16String` delegates to.                                                                                            |
+| `MSG_CODEPAGES`                     | const | `Readonly<Record<number, string>>`                           | Maps a Windows codepage number to the WHATWG Encoding Standard label `resolveCodepage` decodes it under, such as `1251` to `'windows-1251'`.                                  |
+| `RTF_DICTIONARY`                    | const | `string`                                                     | Holds the 207-character string MS-OXRTFCP § 2.1.2.1 preloads into the 4096-byte dictionary that `decompressRTF` reads references from.                                        |
+| `RTF_CRC_TABLE`                     | const | `readonly number[]`                                          | Holds the reflected CRC-32 table (polynomial `0xEDB88320`) `decompressRTF` checks a compressed RTF body's content against, as MS-OXRTFCP § 2.1.3.2 computes it.               |
+| `RTF_COMPRESSED_MAGIC`              | const | `1967544908`                                                 | Names the `COMPTYPE` of a compressed RTF body, `LZFu` read as a little-endian 32-bit integer (`0x75465A4C`), per MS-OXRTFCP § 2.2.2.1.                                        |
+| `RTF_UNCOMPRESSED_MAGIC`            | const | `1095517517`                                                 | Names the `COMPTYPE` of an uncompressed RTF body, `MELA` read as a little-endian 32-bit integer (`0x414C454D`), per MS-OXRTFCP § 2.2.2.1.                                     |
+| `RTF_MAX_DEPTH`                     | const | `1024`                                                       | Caps the RTF group nesting depth `extractRTFHTML` accepts (1024).                                                                                                             |
 | `MSG_BURNER_INTS_PER_SECTOR`        | const | `number`                                                     | Holds the number of 32-bit FAT and DIFAT entries one standard sector carries (128).                                                                                           |
 | `MSG_BURNER_DIFAT_HEADER_SLOTS`     | const | `109`                                                        | Caps the DIFAT entries stored directly in the CFB header (109).                                                                                                               |
 | `MSG_BURNER_FAT_SECTOR_MARKER`      | const | `-3`                                                         | Marks a sector as itself part of the FAT (-3).                                                                                                                                |
@@ -178,6 +184,10 @@ Pure, mostly-total leaves from [`helpers.ts`](../src/core/helpers.ts) — the CF
 | `computeSectors`        | function | `(bytes: number, sectorSize: number) => number`                                      | Computes how many sectors of a given size hold a byte count, answering 0 for a count at or below zero.                                                                                                                                       |
 | `compareCFBName`        | function | `(a: string, b: string) => number`                                                   | Orders two directory names as the compound file format requires, comparing by UTF-16 length first and then by uppercased code points.                                                                                                        |
 | `isMSGFile`             | function | `(view: DataView) => boolean`                                                        | Reports whether a `DataView`'s first 8 bytes match the CFB magic signature.                                                                                                                                                                  |
+| `resolveCodepage`       | function | `(codepage: number \| undefined) => string`                                          | Resolves the WHATWG Encoding Standard label a Windows codepage decodes under: its `MSG_CODEPAGES` label when the host's `TextDecoder` supports that label, and `FALLBACK_CHARSET` for an absent, unmapped, or unsupported codepage.          |
+| `resolveCharset`        | function | `(charset: number, codepage: number) => number`                                      | Resolves the Windows codepage the text of an RTF font with a `\fcharsetN` charset decodes in, answering the document's default codepage for the default charset (`1`) and for every charset no Windows codepage serves.                      |
+| `decompressRTF`         | function | `(bytes: Uint8Array) => Uint8Array \| undefined`                                     | Decompresses a `PidTagRtfCompressed` body into its RTF bytes as MS-OXRTFCP reads it, answering `undefined` for a body that is not well formed, and never throws.                                                                             |
+| `extractRTFHTML`        | function | `(rtf: Uint8Array) => string \| undefined`                                           | Extracts the HTML an RTF document encapsulates as MS-OXRTFEX reads it, answering `undefined` for RTF that encapsulates no HTML or is not well formed, and never throws.                                                                      |
 | `detectFormat`          | function | `(name: string \| undefined, mime: string \| undefined) => EmailFormat \| undefined` | Derives the `EmailFormat` from a file name, a MIME type, or both, answering `undefined` when neither hints at a format.                                                                                                                      |
 | `scanSeparators`        | function | `(text: string, separators: string) => readonly number[]`                            | Scans structured header text for the offsets of each separator character that sits outside a quoted string, a comment, and an angle-bracketed address.                                                                                       |
 | `removeComments`        | function | `(text: string) => string`                                                           | Removes each closed top-level comment from structured header text, reading a comment and the whitespace around it as one space (RFC 5322 § 3.2.2), and trims the result.                                                                     |
@@ -203,6 +213,10 @@ import {
 	computeSectors,
 	compareCFBName,
 	isMSGFile,
+	resolveCodepage,
+	resolveCharset,
+	decompressRTF,
+	extractRTFHTML,
 	decodeText,
 	supportsEncoding,
 	inferCharset,
@@ -228,6 +242,11 @@ roundUpToMultiple(10, 8) // 16
 computeSectors(100, 64) // 2
 compareCFBName('a', 'b') // negative
 isMSGFile(new DataView(new Uint8Array(8).buffer)) // false — no CFB magic
+resolveCodepage(1251) // 'windows-1251'
+resolveCodepage(undefined) // 'windows-1252'
+resolveCharset(204, 1252) // 1251
+decompressRTF(new Uint8Array(16)) // undefined — no COMPTYPE
+extractRTFHTML(new TextEncoder().encode('{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}hi}')) // '<p>hi'
 detectFormat('message.eml', undefined) // 'eml'
 decodeText(new Uint8Array([0xe9]), 'windows-1252') // 'é'
 decodeText(new Uint8Array([0x41]), 'x-unknown') // undefined

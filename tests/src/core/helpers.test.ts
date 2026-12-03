@@ -2,6 +2,17 @@ import { describe, expect, it } from 'vitest'
 import { decodeBase64, decodeUTF16LE, encodeUTF8 } from '@orkestrel/codec'
 import {
 	isMSGFile,
+	MSG,
+	MSG_CODEPAGES,
+	RTF_COMPRESSED_MAGIC,
+	RTF_CRC_TABLE,
+	RTF_DICTIONARY,
+	RTF_MAX_DEPTH,
+	RTF_UNCOMPRESSED_MAGIC,
+	resolveCodepage,
+	resolveCharset,
+	decompressRTF,
+	extractRTFHTML,
 	MSG_FILE_HEADER,
 	truncateAtNull,
 	readUTF16String,
@@ -33,7 +44,7 @@ import {
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes } from '../../setup.js'
-import { readFixture } from '../../setupServer.js'
+import { buildCompressedRTF, frameCompressedRTF, readFixture } from '../../setupServer.js'
 
 // helpers.ts is the root-level exported utility surface for @src/core — the pure
 // leaves `.claude/rules/architecture.md` § Functions and orchestration places there,
@@ -608,6 +619,378 @@ describe('isMSGFile', () => {
 
 		const bytes = readFixture('test.msg')
 		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(true)
+	})
+})
+
+// The 49-byte compressed RTF of MS-OXRTFCP § 3.1.1.1.
+const RTF_EXAMPLE: readonly number[] = [
+	0x2d, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x4c, 0x5a, 0x46, 0x75, 0xf1, 0xc5, 0xc7, 0xa7,
+	0x03, 0x00, 0x0a, 0x00, 0x72, 0x63, 0x70, 0x67, 0x31, 0x32, 0x35, 0x42, 0x32, 0x0a, 0xf3, 0x20,
+	0x68, 0x65, 0x6c, 0x09, 0x00, 0x20, 0x62, 0x77, 0x05, 0xb0, 0x6c, 0x64, 0x7d, 0x0a, 0x80, 0x0f,
+	0xa0,
+]
+
+// Each row reads [defect, edit to the worked example's header or content].
+const RTF_REFUSALS: ReadonlyArray<readonly [string, (view: DataView) => void]> = [
+	['a flipped content byte', (view) => view.setUint8(20, view.getUint8(20) ^ 0x01)],
+	['a flipped CRC byte', (view) => view.setUint8(12, view.getUint8(12) ^ 0x01)],
+	['an unknown COMPTYPE', (view) => view.setUint32(8, 0x12345678, true)],
+	['a COMPSIZE beyond the input', (view) => view.setUint32(0, 46, true)],
+	['a COMPSIZE under the header', (view) => view.setUint32(0, 11, true)],
+	['a RAWSIZE over the expansion bound', (view) => view.setUint32(4, 0xffffffff, true)],
+	[
+		'a MELA RAWSIZE over the content',
+		(view) => {
+			view.setUint32(8, RTF_UNCOMPRESSED_MAGIC, true)
+			view.setUint32(4, 0xffffffff, true)
+		},
+	],
+	['a RAWSIZE a literal overruns', (view) => view.setUint32(4, 42, true)],
+	['a RAWSIZE a reference overruns', (view) => view.setUint32(4, 20, true)],
+	['a RAWSIZE past the output', (view) => view.setUint32(4, 44, true)],
+]
+
+// Each row reads [Windows charset, codepage].
+const RTF_CHARSETS: ReadonlyArray<readonly [number, number]> = [
+	[0, 1252],
+	[77, 10000],
+	[128, 932],
+	[129, 949],
+	[134, 936],
+	[136, 950],
+	[161, 1253],
+	[162, 1254],
+	[163, 1258],
+	[177, 1255],
+	[178, 1256],
+	[186, 1257],
+	[204, 1251],
+	[222, 874],
+	[238, 1250],
+]
+
+// An HTML document encapsulated in the shape of the MS-OXRTFEX § 3.1 example.
+const RTF_HTML_DOCUMENT = [
+	'{\\rtf1\\ansi\\ansicpg1251\\fromhtml1 \\deff0{\\fonttbl',
+	'{\\f0\\fswiss\\fcharset204 Arial;}',
+	'{\\f1\\fmodern Courier New;}',
+	'{\\f2\\fswiss\\fcharset0 Arial;}}',
+	'{\\colortbl\\red0\\green0\\blue0;}',
+	'{\\*\\generator Msftedit 5.41;}',
+	'{\\*\\htmltag19 <html>}',
+	'{\\*\\htmltag34 <head>}',
+	'{\\*\\htmltag1 \\par <style>\\par p \\{ margin: 0 \\}\\par q:before \\{ content: "\\\\201C" \\}\\par </style>}',
+	'{\\*\\htmltag41 </head>}',
+	'{\\*\\htmltag50 <body>}\\htmlrtf \\f0\\fs20\\htmlrtf0',
+	"{\\*\\htmltag64 <p>}\\htmlrtf {\\htmlrtf0 \\'cf\\'f0\\'e8\\'e2\\'e5\\'f2{\\*\\htmltag84 &nbsp;}" +
+		"\\htmlrtf\\'a0\\htmlrtf0 {\\*\\htmltag148 <b>}\\htmlrtf {\\b\\htmlrtf0 bold\\htmlrtf }\\htmlrtf0 " +
+		"{\\*\\htmltag156 </b>} {\\f2 caf\\'e9} {\\*\\htmltag84 &lt;}\\htmlrtf <\\htmlrtf0 " +
+		'\\uc1\\u8364 ?\\u-21504 ?\\htmlrtf\\par}\\htmlrtf0',
+	'{\\*\\htmltag72 </p>}',
+	'{\\*\\htmltag58 </body>}',
+	'{\\*\\htmltag27 </html>}}',
+].join('\r\n')
+
+const RTF_HTML_ORIGINAL =
+	'<html><head>\r\n<style>\r\np { margin: 0 }\r\nq:before { content: "\\201C" }\r\n</style></head>' +
+	'<body><p>Привет&nbsp;<b>bold</b> café &lt;€가</p></body></html>'
+
+// Each row reads [defect, RTF as one byte per character].
+const RTF_MALFORMED: ReadonlyArray<readonly [string, string]> = [
+	['an empty input', ''],
+	['the opening alone', '{\\rtf1'],
+	['text outside any group', '\\rtf1\\fromhtml1 x'],
+	['an unclosed document', '{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}'],
+	['a closing brace before any group', '}{\\rtf1\\fromhtml1 }'],
+	['a hex escape cut short by a brace', "{\\rtf1\\fromhtml1 \\'4}"],
+	['a hex escape with no hex digit', "{\\rtf1\\fromhtml1 \\'zz}"],
+	['a trailing backslash', '{\\rtf1\\fromhtml1 \\'],
+	['a trailing control word', '{\\rtf1\\fromhtml1 \\par'],
+	['a trailing parameter', '{\\rtf1\\fromhtml1 \\u-'],
+	['control and high bytes', '{\\rtf1\\fromhtml1 \x00\xff\x80\\\x00{\\\xff}'],
+]
+
+describe('resolveCodepage', () => {
+	it('resolves every mapped codepage whose label the host decodes to that label', () => {
+		const entries = Object.entries(MSG_CODEPAGES).filter(([, label]) => supportsEncoding(label))
+		expect(entries.length).toBe(Object.keys(MSG_CODEPAGES).length - 1)
+		expect(
+			entries.filter(([codepage, label]) => resolveCodepage(Number(codepage)) !== label),
+		).toEqual([])
+		expect(resolveCodepage(1251)).toBe('windows-1251')
+		expect(resolveCodepage(65001)).toBe('utf-8')
+	})
+
+	it('falls back to windows-1252 for an absent or unmapped codepage', () => {
+		expect(resolveCodepage(undefined)).toBe('windows-1252')
+		expect(resolveCodepage(0)).toBe('windows-1252')
+		expect(resolveCodepage(28602)).toBe('windows-1252')
+		expect(resolveCodepage(-1)).toBe('windows-1252')
+	})
+
+	it('falls back to windows-1252 for a mapped label the host decoder refuses', () => {
+		expect(MSG_CODEPAGES[50225]).toBe('iso-2022-kr')
+		expect(supportsEncoding('iso-2022-kr')).toBe(false)
+		expect(resolveCodepage(50225)).toBe('windows-1252')
+	})
+
+	it('publishes a frozen codepage table', () => {
+		expect(Object.isFrozen(MSG_CODEPAGES)).toBe(true)
+		expect(Reflect.set(MSG_CODEPAGES, 1251, 'utf-8')).toBe(false)
+	})
+})
+
+describe('resolveCharset', () => {
+	it('maps each Windows charset to its codepage', () => {
+		expect(RTF_CHARSETS.map(([charset]) => [charset, resolveCharset(charset, 437)])).toEqual(
+			RTF_CHARSETS,
+		)
+	})
+
+	it('answers the default codepage for the default charset and an unknown one', () => {
+		expect(resolveCharset(1, 932)).toBe(932)
+		expect(resolveCharset(2, 1251)).toBe(1251)
+		expect(resolveCharset(255, 1250)).toBe(1250)
+	})
+})
+
+describe('decompressRTF', () => {
+	it('reproduces the MS-OXRTFCP worked example byte for byte', () => {
+		const output = decompressRTF(Uint8Array.from(RTF_EXAMPLE))
+		expect(output && Array.from(output)).toEqual(
+			Array.from(asciiBytes('{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n')),
+		)
+	})
+
+	it('reads the example through a view at a non-zero byte offset', () => {
+		const backing = new Uint8Array(RTF_EXAMPLE.length + 3)
+		backing.set(RTF_EXAMPLE, 3)
+		expect(decompressRTF(backing.subarray(3))?.length).toBe(43)
+	})
+
+	it.each(['test', 'unicode1', 'msgInMsg', 'attachmentFiles'])(
+		'decompresses %s.msg to RAWSIZE bytes opening {\\rtf1',
+		(name) => {
+			const compressed = requireValue(new MSG(readFixture(`${name}.msg`)).fields?.compressedRTF)
+			const raw = new DataView(compressed.buffer, compressed.byteOffset).getUint32(4, true)
+			const output = requireValue(decompressRTF(compressed))
+			expect(output.length).toBe(raw)
+			expect(Array.from(output.subarray(0, 6))).toEqual(Array.from(asciiBytes('{\\rtf1')))
+		},
+	)
+
+	it('copies a reference that overlaps the bytes it writes', () => {
+		// Literal `a` at ring position 207, then offset 207 length 5, then the end reference at 213.
+		expect(
+			Array.from(
+				decompressRTF(
+					frameCompressedRTF(Uint8Array.from([0x06, 0x61, 0x0c, 0xf3, 0x0d, 0x50]), 6),
+				) ?? [],
+			),
+		).toEqual(Array.from(asciiBytes('aaaaaa')))
+	})
+
+	it('reads zeros from a ring slot past the dictionary that no output has reached', () => {
+		const body = frameCompressedRTF(Uint8Array.from([0x03, 0x12, 0xc0, 0x0d, 0x10]), 2)
+		expect(Array.from(decompressRTF(body) ?? [])).toEqual([0, 0])
+	})
+
+	it('decompresses the literal-token bodies buildCompressedRTF writes', () => {
+		const rtf = asciiBytes('{\\rtf1 literal tokens across more than one control byte}')
+		expect(Array.from(decompressRTF(buildCompressedRTF(rtf)) ?? [])).toEqual(Array.from(rtf))
+	})
+
+	it('passes MELA content through as a copy of its first RAWSIZE bytes', () => {
+		const body = buildCompressedRTF(asciiBytes('{\\rtf1 plain}'), RTF_UNCOMPRESSED_MAGIC)
+		const output = requireValue(decompressRTF(body))
+		body.fill(0, 16)
+		expect(Array.from(output)).toEqual(Array.from(asciiBytes('{\\rtf1 plain}')))
+
+		const shorter = buildCompressedRTF(asciiBytes('{}xyz'), RTF_UNCOMPRESSED_MAGIC)
+		new DataView(shorter.buffer).setUint32(4, 2, true)
+		expect(Array.from(decompressRTF(shorter) ?? [])).toEqual(Array.from(asciiBytes('{}')))
+	})
+
+	it.each(RTF_REFUSALS)('returns undefined for %s', (_, edit) => {
+		const body = Uint8Array.from(RTF_EXAMPLE)
+		edit(new DataView(body.buffer))
+		expect(captureError(() => decompressRTF(body))).toBeUndefined()
+		expect(decompressRTF(body)).toBeUndefined()
+	})
+
+	it.each([0, 1, 15, 16, 30, 47])(
+		'returns undefined for the example truncated to %i bytes',
+		(length) => {
+			expect(decompressRTF(Uint8Array.from(RTF_EXAMPLE).subarray(0, length))).toBeUndefined()
+		},
+	)
+
+	it('returns undefined for content that ends before the end reference', () => {
+		expect(decompressRTF(frameCompressedRTF(Uint8Array.from([0x00, 0x61]), 1))).toBeUndefined()
+	})
+
+	it('returns undefined for a MELA RAWSIZE beyond its content', () => {
+		const body = buildCompressedRTF(asciiBytes('{}'), RTF_UNCOMPRESSED_MAGIC)
+		new DataView(body.buffer).setUint32(4, 3, true)
+		expect(decompressRTF(body)).toBeUndefined()
+	})
+
+	it('returns undefined for a MELA COMPSIZE beyond the input', () => {
+		const body = buildCompressedRTF(asciiBytes('{}'), RTF_UNCOMPRESSED_MAGIC)
+		const view = new DataView(body.buffer)
+		view.setUint32(0, 22, true)
+		view.setUint32(4, 5, true)
+		expect(decompressRTF(body)).toBeUndefined()
+	})
+
+	it('allocates no output for a RAWSIZE over the expansion bound', () => {
+		const body = Uint8Array.from(RTF_EXAMPLE)
+		new DataView(body.buffer).setUint32(4, 0xffffffff, true)
+		const before = process.memoryUsage().arrayBuffers
+		const output = decompressRTF(body)
+		// A preallocated output at this RAWSIZE adds 4 GiB of array buffers until collected.
+		expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(0x100000)
+		expect(output).toBeUndefined()
+	})
+
+	it('publishes the dictionary, the CRC table, and the COMPTYPE magic numbers', () => {
+		expect(RTF_DICTIONARY.length).toBe(207)
+		expect(RTF_DICTIONARY.startsWith('{\\rtf1\\ansi\\mac\\deff0\\deftab720')).toBe(true)
+		expect(RTF_CRC_TABLE.length).toBe(256)
+		expect(RTF_CRC_TABLE[1]).toBe(0x77073096)
+		expect(RTF_CRC_TABLE[255]).toBe(0x2d02ef8d)
+		expect(Object.isFrozen(RTF_CRC_TABLE)).toBe(true)
+		expect(RTF_COMPRESSED_MAGIC).toBe(new DataView(asciiBytes('LZFu').buffer).getUint32(0, true))
+		expect(RTF_UNCOMPRESSED_MAGIC).toBe(new DataView(asciiBytes('MELA').buffer).getUint32(0, true))
+	})
+})
+
+describe('extractRTFHTML', () => {
+	it('recovers the HTML a document in the shape of the MS-OXRTFEX example encapsulates', () => {
+		expect(extractRTFHTML(asciiBytes(RTF_HTML_DOCUMENT))).toBe(RTF_HTML_ORIGINAL)
+	})
+
+	it.each(['test', 'unicode1', 'msgInMsg', 'attachmentFiles'])(
+		'extracts HTML opening with a tag from %s.msg',
+		(name) => {
+			const compressed = requireValue(new MSG(readFixture(`${name}.msg`)).fields?.compressedRTF)
+			const html = requireValue(extractRTFHTML(requireValue(decompressRTF(compressed))))
+			expect(html).toMatch(/^\s*<[!a-z]/iu)
+			expect(html).toMatch(/<\/html>\s*$/iu)
+		},
+	)
+
+	it('decodes the Shift-JIS text of unicode1.msg through its fcharset128 font', () => {
+		const compressed = requireValue(new MSG(readFixture('unicode1.msg')).fields?.compressedRTF)
+		const html = requireValue(extractRTFHTML(requireValue(decompressRTF(compressed))))
+		expect(html).toMatch(/[぀-ヿ一-鿿]/u)
+		expect(html).not.toContain(REPLACEMENT)
+	})
+
+	it('returns undefined for RTF made from plain text', () => {
+		expect(
+			extractRTFHTML(
+				asciiBytes('{\\rtf1\\ansi\\ansicpg1252\\fromtext \\deff0{\\fonttbl{\\f0 Arial;}}hi}'),
+			),
+		).toBeUndefined()
+		expect(
+			extractRTFHTML(asciiBytes('{\\rtf1\\fromtext\\fromhtml1 {\\*\\htmltag <p>}}')),
+		).toBeUndefined()
+	})
+
+	it('returns undefined for RTF that names neither fromhtml1 nor fromtext', () => {
+		expect(
+			extractRTFHTML(asciiBytes('{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Arial;}}hi}')),
+		).toBeUndefined()
+		expect(
+			extractRTFHTML(asciiBytes('{\\rtf1\\ansi\\fromhtml0 {\\*\\htmltag <p>}}')),
+		).toBeUndefined()
+	})
+
+	it('reads fromhtml1 as the tenth token after rtf1 and not as the eleventh', () => {
+		expect(
+			extractRTFHTML(asciiBytes(`{\\rtf1${'\\ansi'.repeat(9)}\\fromhtml1 {\\*\\htmltag <p>}}`)),
+		).toBe('<p>')
+		expect(
+			extractRTFHTML(asciiBytes(`{\\rtf1${'\\ansi'.repeat(10)}\\fromhtml1 {\\*\\htmltag <p>}}`)),
+		).toBeUndefined()
+		expect(
+			extractRTFHTML(asciiBytes(`{\\rtf1${'{}'.repeat(10)}\\fromhtml1 {\\*\\htmltag <p>}}`)),
+		).toBeUndefined()
+	})
+
+	it('accepts nesting at RTF_MAX_DEPTH and refuses nesting past it', () => {
+		const header = '{\\rtf1\\fromhtml1 '
+		expect(
+			extractRTFHTML(
+				asciiBytes(`${header}${'{'.repeat(RTF_MAX_DEPTH - 1)}x${'}'.repeat(RTF_MAX_DEPTH)}`),
+			),
+		).toBe('x')
+		expect(
+			extractRTFHTML(
+				asciiBytes(`${header}${'{'.repeat(RTF_MAX_DEPTH)}x${'}'.repeat(RTF_MAX_DEPTH + 1)}`),
+			),
+		).toBeUndefined()
+	})
+
+	it('reads each fcharset font table entry and only the first font table', () => {
+		const rtf =
+			'{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 {\\fonttbl{\\f0\\fcharset204 A;}{\\f1 B;}}' +
+			"{\\fonttbl{\\f1\\fcharset204 C;}}\\f0\\'cf\\f1\\'cf}"
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('ПÏ')
+	})
+
+	it('decodes htmltag bytes in the ansicpg codepage and text in the current font, restored per group', () => {
+		const rtf =
+			'{\\rtf1\\ansi\\ansicpg1251\\fromhtml1 \\deff0{\\fonttbl{\\f0\\fcharset204 A;}{\\f1\\fcharset0 B;}}' +
+			"\\f1{\\*\\htmltag \\'e9}\\'e9{\\f0\\'e9}\\'e9\\f0{\\f1 x}\\'e9}"
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('йéйéxй')
+	})
+
+	it('emits tab, line, and par inside and outside an htmltag group', () => {
+		const rtf =
+			'{\\rtf1\\fromhtml1 {\\*\\htmltag a\\tab b\\line c\\par d}e\\tab f\\line g\\par\nh\\\nend}'
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('a\tb\r\nc\r\nde\tf\r\ng\r\nh\r\nend')
+	})
+
+	it('skips the ucN fallback characters, a control word or a hex byte counting as one', () => {
+		const rtf = "{\\rtf1\\fromhtml1 \\uc2\\u8364 ab\\u8364\\'80\\b x{\\uc0\\u8364}y\\u8364 ?zw}"
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('€€x€y€w')
+		expect(extractRTFHTML(asciiBytes('{\\rtf1\\fromhtml1 \\u8364\\par x}'))).toBe('€x')
+		expect(extractRTFHTML(asciiBytes('{\\rtf1\\fromhtml1 \\u8364\\~x}'))).toBe('€x')
+	})
+
+	it('ends the fallback characters at a brace and reads a negative ucN as 0', () => {
+		expect(extractRTFHTML(asciiBytes('{\\rtf1\\fromhtml1 {\\u8364}x\\u8364{y}}'))).toBe('€x€y')
+		expect(extractRTFHTML(asciiBytes('{\\rtf1\\fromhtml1 \\uc-1\\u8364\\par ?x}'))).toBe('€\r\n?x')
+	})
+
+	it('scopes htmlrtf suppression to its group', () => {
+		const rtf = '{\\rtf1\\fromhtml1 a{\\htmlrtf b}c\\htmlrtf1 d{\\htmlrtf0 e}f\\htmlrtf0 g}'
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('aceg')
+	})
+
+	it('skips the header destinations and every unknown ignorable destination', () => {
+		const rtf =
+			'{\\rtf1\\fromhtml1 {\\colortbl x;}{\\stylesheet x}{\\info x}{\\pict x}{\\*\\generator x}' +
+			'{\\*\\mhtmltag x}{\\*\\generator {\\*\\htmltag x}}{\\*\\htmltag y}z}'
+		expect(extractRTFHTML(asciiBytes(rtf))).toBe('yz')
+	})
+
+	it('never throws and returns undefined for every truncation of a well-formed document', () => {
+		const bytes = asciiBytes(RTF_HTML_DOCUMENT)
+		const readings = Array.from(
+			{ length: bytes.length },
+			(_, length) =>
+				captureError(() => extractRTFHTML(bytes.subarray(0, length))) ??
+				extractRTFHTML(bytes.subarray(0, length)),
+		)
+		expect(readings.filter((reading) => reading !== undefined)).toEqual([])
+	})
+
+	it.each(RTF_MALFORMED)('returns undefined without throwing for %s', (_, rtf) => {
+		expect(captureError(() => extractRTFHTML(asciiBytes(rtf)))).toBeUndefined()
+		expect(extractRTFHTML(asciiBytes(rtf))).toBeUndefined()
 	})
 })
 

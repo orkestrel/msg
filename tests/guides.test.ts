@@ -54,12 +54,14 @@ await new GuideCommand({
 		decodeQuotedPrintable,
 		decodePercentEncoding,
 		decodeText,
+		decompressRTF,
 		detectFormat,
 		extractAddresses,
 		extractMessage,
 		extractMessageFromMSG,
 		extractMIMEHeader,
 		extractMIMEHeaders,
+		extractRTFHTML,
 		fileTimeToUTCString,
 		formatEmailAddress,
 		inferCharset,
@@ -77,6 +79,8 @@ await new GuideCommand({
 		readMicrosoftUUID,
 		readUTF16String,
 		removeComments,
+		resolveCharset,
+		resolveCodepage,
 		roundUpToMultiple,
 		scanSeparators,
 		supportsEncoding,
@@ -230,6 +234,13 @@ await new GuideCommand({
 			expect(computeSectors(100, 64)).toBe(2)
 			expect(compareCFBName('a', 'b')).toBeLessThan(0)
 			expect(isMSGFile(new DataView(new Uint8Array(8).buffer))).toBe(false)
+			expect(resolveCodepage(1251)).toBe('windows-1251')
+			expect(resolveCodepage(undefined)).toBe('windows-1252')
+			expect(resolveCharset(204, 1252)).toBe(1251)
+			expect(decompressRTF(new Uint8Array(16))).toBeUndefined()
+			expect(
+				extractRTFHTML(new TextEncoder().encode('{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}hi}')),
+			).toBe('<p>hi')
 			expect(detectFormat('message.eml', undefined)).toBe('eml')
 			expect(decodeText(new Uint8Array([0xe9]), 'windows-1252')).toBe('é')
 			expect(decodeText(new Uint8Array([0x41]), 'x-unknown')).toBeUndefined()

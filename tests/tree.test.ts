@@ -28,7 +28,7 @@ describe('the msg decision matrix', () => {
 	const matrix = readMatrix(MATRIX_DIRECTORY, 'msg')
 
 	it('registers msg.md as a structurally sound conflict-free matrix', () => {
-		expect(listMatrices(MATRIX_DIRECTORY)).toEqual(['msg'])
+		expect(listMatrices(MATRIX_DIRECTORY)).toEqual(['msg', 'rtf'])
 		expect(scanMatrix(matrix).map(describeMatrixFinding)).toEqual([])
 	})
 

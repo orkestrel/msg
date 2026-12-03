@@ -371,6 +371,107 @@ export const MSG_PIDLIDS: Readonly<Record<string, Readonly<Record<number, string
  */
 export const UTF16LE_DECODER = new TextDecoder('utf-16le', { ignoreBOM: true })
 
+// === RTF and Codepages
+
+/**
+ * Maps a Windows codepage number to the WHATWG Encoding Standard label `resolveCodepage` decodes
+ * it under, such as `1251` to `'windows-1251'`.
+ *
+ * @remarks
+ * Covers the codepages a `PidTagInternetCodepage` value or an RTF `\ansicpg` or `\fcharset` names:
+ * the Windows ANSI codepages, the East Asian codepages, UTF-8, UTF-16, the KOI8 codepages, and the
+ * defined ISO-8859 parts. ISO-2022-KR (`50225`) maps to the label the Encoding Standard reserves
+ * for it, which no host decodes, so `resolveCodepage` answers `windows-1252` for it.
+ */
+export const MSG_CODEPAGES: Readonly<Record<number, string>> = Object.freeze({
+	874: 'windows-874',
+	932: 'shift_jis',
+	936: 'gbk',
+	949: 'euc-kr',
+	950: 'big5',
+	1200: 'utf-16le',
+	1201: 'utf-16be',
+	1250: 'windows-1250',
+	1251: 'windows-1251',
+	1252: 'windows-1252',
+	1253: 'windows-1253',
+	1254: 'windows-1254',
+	1255: 'windows-1255',
+	1256: 'windows-1256',
+	1257: 'windows-1257',
+	1258: 'windows-1258',
+	10000: 'macintosh',
+	20127: 'us-ascii',
+	20866: 'koi8-r',
+	21866: 'koi8-u',
+	28591: 'iso-8859-1',
+	28592: 'iso-8859-2',
+	28593: 'iso-8859-3',
+	28594: 'iso-8859-4',
+	28595: 'iso-8859-5',
+	28596: 'iso-8859-6',
+	28597: 'iso-8859-7',
+	28598: 'iso-8859-8',
+	28599: 'iso-8859-9',
+	28600: 'iso-8859-10',
+	28601: 'iso-8859-11',
+	28603: 'iso-8859-13',
+	28604: 'iso-8859-14',
+	28605: 'iso-8859-15',
+	50220: 'iso-2022-jp',
+	50221: 'iso-2022-jp',
+	50222: 'iso-2022-jp',
+	50225: 'iso-2022-kr',
+	51932: 'euc-jp',
+	54936: 'gb18030',
+	65001: 'utf-8',
+})
+
+/**
+ * Holds the 207-character string MS-OXRTFCP § 2.1.2.1 preloads into the 4096-byte dictionary
+ * that `decompressRTF` reads references from.
+ */
+export const RTF_DICTIONARY: string =
+	'{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx'
+
+/**
+ * Holds the reflected CRC-32 table (polynomial `0xEDB88320`) `decompressRTF` checks a compressed
+ * RTF body's content against, as MS-OXRTFCP § 2.1.3.2 computes it.
+ *
+ * @remarks
+ * A frozen number array rather than a typed array, because `Object.freeze` refuses a typed array
+ * with elements.
+ */
+export const RTF_CRC_TABLE: readonly number[] = Object.freeze(
+	Array.from({ length: 256 }, (_, index) =>
+		Array.from({ length: 8 }).reduce<number>(
+			(value) => (value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1),
+			index,
+		),
+	),
+)
+
+/**
+ * Names the `COMPTYPE` of a compressed RTF body, `LZFu` read as a little-endian 32-bit integer
+ * (`0x75465A4C`), per MS-OXRTFCP § 2.2.2.1.
+ */
+export const RTF_COMPRESSED_MAGIC = 0x75465a4c
+
+/**
+ * Names the `COMPTYPE` of an uncompressed RTF body, `MELA` read as a little-endian 32-bit integer
+ * (`0x414C454D`), per MS-OXRTFCP § 2.2.2.1.
+ */
+export const RTF_UNCOMPRESSED_MAGIC = 0x414c454d
+
+/**
+ * Caps the RTF group nesting depth `extractRTFHTML` accepts (1024).
+ *
+ * @remarks
+ * A document that opens a group past this depth reads as malformed, and `extractRTFHTML` answers
+ * `undefined` for it.
+ */
+export const RTF_MAX_DEPTH = 1024
+
 // === MSGBurner
 
 /**

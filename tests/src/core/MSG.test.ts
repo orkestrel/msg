@@ -23,7 +23,7 @@ import {
 	withByteOffset,
 	bigBlockSizeOf,
 } from '../../setup.js'
-import { readFixture } from '../../setupServer.js'
+import { buildCompressedRTF, buildHTMLMessage, readFixture } from '../../setupServer.js'
 
 // Mirrors src/core/MSG.ts 1:1, as `.claude/rules/tests.md` § Test contract requires:
 // the single MSG class parses both .eml (RFC 2822 / MIME) and .msg (CFB/OLE2) input
@@ -156,6 +156,43 @@ describe('MSG — msg input', () => {
 			expect(msg.fields?.category).toBe('msg')
 		},
 	)
+})
+
+describe('MSG — html of a msg input', () => {
+	it.each(['test.msg', 'attachmentFiles.msg', 'msgInMsg.msg', 'unicode1.msg'])(
+		'reads the HTML the RTF body of %s encapsulates',
+		(name) => {
+			const html = requireValue(new MSG(toArrayBuffer(readFixture(name))).chain.messages[0]).html
+
+			expect(html.length).toBeGreaterThan(0)
+			expect(html).toMatch(/^\s*<[!a-z]/iu)
+		},
+	)
+
+	it('decodes a binary PidTagHtml in windows-1251 under internet codepage 1251', () => {
+		const html = Uint8Array.from([
+			0x3c, 0x62, 0x3e, 0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, 0x3c, 0x2f, 0x62, 0x3e,
+		])
+		const message = new MSG(buildHTMLMessage({ html, internetCodepage: 1251 })).chain.messages[0]
+
+		expect(message?.html).toBe('<b>Привет</b>')
+	})
+
+	it('reads the string PidTagHtml ahead of the binary one, and the binary one ahead of the RTF body', () => {
+		const binary = new TextEncoder().encode('<i>binary</i>')
+		const compressedRTF = buildCompressedRTF(
+			new TextEncoder().encode('{\\rtf1\\fromhtml1 {\\*\\htmltag <u>}rtf{\\*\\htmltag </u>}}'),
+		)
+		const sources = [
+			{ bodyHTML: '<s>string</s>', html: binary, compressedRTF },
+			{ html: binary, compressedRTF },
+			{ compressedRTF },
+		]
+
+		expect(
+			sources.map((parts) => new MSG(buildHTMLMessage(parts)).chain.messages[0]?.html),
+		).toEqual(['<s>string</s>', '<i>binary</i>', '<u>rtf</u>'])
+	})
 })
 
 // === Constructor input forms

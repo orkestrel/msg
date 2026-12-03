@@ -33,8 +33,12 @@ import {
 	decodeMIMEEncoding,
 	decodeMIMEText,
 	decodeMIMEWords,
+	decodeText,
+	decompressRTF,
 	extractAddresses,
+	extractRTFHTML,
 	formatEmailAddress,
+	resolveCodepage,
 } from './helpers.js'
 
 /**
@@ -455,7 +459,13 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
 		subject: fields.subject ?? '',
 		date,
 		text: fields.body ?? '',
-		html: fields.bodyHTML ?? '',
+		html:
+			fields.bodyHTML ??
+			(fields.html === undefined
+				? undefined
+				: decodeText(fields.html, resolveCodepage(fields.internetCodepage))) ??
+			extractRTFHTML(decompressRTF(fields.compressedRTF ?? new Uint8Array()) ?? new Uint8Array()) ??
+			'',
 		attachments,
 	}
 }

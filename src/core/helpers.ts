@@ -9,8 +9,14 @@ import {
 	MIME_EXTENSIONS,
 	MIME_PARAMETER_HEADERS,
 	MSG_EXTENSIONS,
+	MSG_CODEPAGES,
 	MSG_FILE_HEADER,
 	MSG_MIME_TYPES,
+	RTF_COMPRESSED_MAGIC,
+	RTF_CRC_TABLE,
+	RTF_DICTIONARY,
+	RTF_MAX_DEPTH,
+	RTF_UNCOMPRESSED_MAGIC,
 	UTF16LE_DECODER,
 } from './constants.js'
 
@@ -128,6 +134,394 @@ export function readMicrosoftUUID(bytes: Uint8Array, offset: number): string {
 export function isMSGFile(view: DataView): boolean {
 	if (view.byteLength < MSG_FILE_HEADER.length) return false
 	return MSG_FILE_HEADER.every((byte, index) => view.getUint8(index) === byte)
+}
+
+// === RTF and Codepages
+
+/**
+ * Resolves the WHATWG Encoding Standard label a Windows codepage decodes under: its
+ * {@link MSG_CODEPAGES} label when the host's `TextDecoder` supports that label, and
+ * {@link FALLBACK_CHARSET} for an absent, unmapped, or unsupported codepage.
+ *
+ * @param codepage - A Windows codepage number, such as a `PidTagInternetCodepage` value
+ * @returns A label the host decodes under
+ *
+ * @example
+ * ```ts
+ * resolveCodepage(1251) // 'windows-1251'
+ * resolveCodepage(undefined) // 'windows-1252'
+ * ```
+ */
+export function resolveCodepage(codepage: number | undefined): string {
+	const label = codepage === undefined ? undefined : MSG_CODEPAGES[codepage]
+	return label !== undefined && supportsEncoding(label) ? label : FALLBACK_CHARSET
+}
+
+/**
+ * Resolves the Windows codepage the text of an RTF font with a `\fcharsetN` charset decodes in,
+ * answering the document's default codepage for the default charset (`1`) and for every charset
+ * no Windows codepage serves.
+ *
+ * @param charset - The font's `\fcharset` parameter, such as `204` for Cyrillic
+ * @param codepage - The document's default codepage, the `\ansicpg` parameter
+ * @returns The Windows codepage the font's text decodes in
+ *
+ * @example
+ * ```ts
+ * resolveCharset(204, 1252) // 1251
+ * resolveCharset(1, 932) // 932
+ * ```
+ */
+export function resolveCharset(charset: number, codepage: number): number {
+	switch (charset) {
+		case 0:
+			return 1252
+		case 77:
+			return 10000
+		case 128:
+			return 932
+		case 129:
+			return 949
+		case 134:
+			return 936
+		case 136:
+			return 950
+		case 161:
+			return 1253
+		case 162:
+			return 1254
+		case 163:
+			return 1258
+		case 177:
+			return 1255
+		case 178:
+			return 1256
+		case 186:
+			return 1257
+		case 204:
+			return 1251
+		case 222:
+			return 874
+		case 238:
+			return 1250
+		default:
+			return codepage
+	}
+}
+
+/**
+ * Decompresses a `PidTagRtfCompressed` body into its RTF bytes as MS-OXRTFCP reads it, answering
+ * `undefined` for a body that is not well formed, and never throws.
+ *
+ * @remarks
+ * A `MELA` body passes the first `RAWSIZE` bytes of its content through as a copy. An `LZFu` body
+ * decompresses through the 4096-byte dictionary {@link RTF_DICTIONARY} preloads. The answer is
+ * `undefined` for a header shorter than 16 bytes, an unknown `COMPTYPE`, a `COMPSIZE` beyond the
+ * input, a `RAWSIZE` above the most the content can expand to (the content length for `MELA`, and
+ * eight bytes per content byte for `LZFu`), an `LZFu` CRC mismatch, output past `RAWSIZE`, and
+ * content that ends before the end reference or short of `RAWSIZE`.
+ *
+ * @param bytes - The compressed RTF body, its 16-byte header included
+ * @returns The `RAWSIZE` decompressed bytes, or `undefined`
+ *
+ * @example
+ * ```ts
+ * const header = [0x0e, 0, 0, 0, 0x02, 0, 0, 0, 0x4d, 0x45, 0x4c, 0x41, 0, 0, 0, 0]
+ * decompressRTF(Uint8Array.from([...header, 0x7b, 0x7d])) // Uint8Array [123, 125]
+ * ```
+ */
+export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
+	if (bytes.length < 16) return undefined
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const end = view.getUint32(0, true) + 4
+	const raw = view.getUint32(4, true)
+	const magic = view.getUint32(8, true)
+	if (end > bytes.length) return undefined
+	if (magic === RTF_UNCOMPRESSED_MAGIC) {
+		return raw > end - 16 ? undefined : new Uint8Array(bytes.subarray(16, 16 + raw))
+	}
+	if (magic !== RTF_COMPRESSED_MAGIC || raw > (end - 16) * 8) return undefined
+	const output = new Uint8Array(raw)
+	let crc = 0
+	let control = 0
+	let bit = 8
+	let high = 0
+	let phase: 'token' | 'reference' | 'end' = 'token'
+	let written = 0
+	for (let index = 16; index < end; index++) {
+		const byte = bytes[index] ?? 0
+		crc = ((RTF_CRC_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8)) >>> 0
+		if (phase === 'end') continue
+		if (phase === 'reference') {
+			const offset = (high << 4) | (byte >>> 4)
+			const position = (RTF_DICTIONARY.length + written) % 4096
+			const length = (byte & 0x0f) + 2
+			// The ring slot a reference reads last took the output byte this many positions back.
+			const distance = (position - offset + 4096) % 4096
+			phase = offset === position ? 'end' : 'token'
+			bit++
+			if (offset === position) continue
+			// A write past RAWSIZE is dropped, and the final length check refuses the body.
+			for (let step = 0; step < length; step++) {
+				const source = written + step - distance
+				output[written + step] =
+					source >= 0
+						? (output[source] ?? 0)
+						: source >= -RTF_DICTIONARY.length
+							? RTF_DICTIONARY.charCodeAt(RTF_DICTIONARY.length + source)
+							: 0
+			}
+			written += length
+			continue
+		}
+		if (bit === 8) {
+			control = byte
+			bit = 0
+			continue
+		}
+		if (((control >>> bit) & 1) === 1) {
+			high = byte
+			phase = 'reference'
+			continue
+		}
+		output[written] = byte
+		written++
+		bit++
+	}
+	return crc === view.getUint32(12, true) && phase === 'end' && written === raw ? output : undefined
+}
+
+/**
+ * Extracts the HTML an RTF document encapsulates as MS-OXRTFEX reads it, answering `undefined`
+ * for RTF that encapsulates no HTML or is not well formed, and never throws.
+ *
+ * @remarks
+ * The document encapsulates HTML when `\fromhtml1` sits among the 10 tokens (a `{` or a control
+ * word) after its opening `{` and `\rtf1`. The reader copies each `\*\htmltag` group's content and
+ * the text outside those groups that no `\htmlrtf` span suppresses, and skips the font table, the
+ * color table, the other header destinations, and every other `\*` destination. `\par` and
+ * `\line` read as CR LF and `\tab` as a tab, in a `\htmltag` group as outside one. A `\'hh` byte
+ * and a literal byte decode in the `\ansicpg` codepage inside a `\htmltag` group and in the current
+ * font's `\fcharset` codepage outside one, a `\uN` inserts its UTF-16 code unit and skips the
+ * `\ucN` fallback characters after it, and `\{`, `\}`, and `\\` read as literal characters. The
+ * answer is `undefined` for an unbalanced group, group nesting past {@link RTF_MAX_DEPTH}, and a
+ * `\'` that two hex digits do not follow.
+ *
+ * @param rtf - The RTF bytes, such as `decompressRTF` returns
+ * @returns The encapsulated HTML, or `undefined`
+ *
+ * @example
+ * ```ts
+ * const rtf = '{\\rtf1\\ansi\\fromhtml1 {\\*\\htmltag <b>}\\htmlrtf {\\b \\htmlrtf0 Hi\\htmlrtf }{\\*\\htmltag </b>}}'
+ * extractRTFHTML(new TextEncoder().encode(rtf)) // '<b>Hi</b>'
+ * ```
+ */
+export function extractRTFHTML(rtf: Uint8Array): string | undefined {
+	// Each byte reads as one character, so a control word's name is a slice of this text.
+	const source = decodeText(rtf, 'windows-1252') ?? ''
+	// The emitted bytes never outnumber the input bytes, and each run decodes in one codepage.
+	const buffer = new Uint8Array(rtf.length)
+	const runs: Array<{ readonly start: number; readonly codepage: number }> = []
+	const frames: Array<{
+		readonly parent: number | undefined
+		readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
+		readonly hidden: boolean
+		readonly font: number | undefined
+		readonly uc: number
+	}> = []
+	const fonts: Array<{ readonly font: number; readonly codepage: number }> = []
+	let lexer: 'text' | 'escape' | 'word' | 'parameter' | 'hex' | 'nibble' | 'end' = 'text'
+	let start = 0
+	let stop = 0
+	let negative = false
+	let parameter = 0
+	let nibble = 0
+	let tokens = 0
+	let html = false
+	let ansi = 1252
+	let depth = 0
+	let frame: number | undefined = undefined
+	let destination: (typeof frames)[number]['destination'] = 'body'
+	let hidden = false
+	let font: number | undefined = undefined
+	let uc = 1
+	let skip = 0
+	let codepages: ReadonlyMap<number, number> | undefined = undefined
+	let page: number | undefined = undefined
+	let written = 0
+	for (let index = 0; index < rtf.length; index++) {
+		const byte = rtf[index] ?? 0
+		if (lexer === 'end') continue
+		const letter = (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a)
+		const digit = byte >= 0x30 && byte <= 0x39
+		const lower = byte | 0x20
+		const value = digit ? byte - 0x30 : lower >= 0x61 && lower <= 0x66 ? lower - 0x57 : undefined
+		const decoded = lexer === 'nibble' && value !== undefined ? nibble * 16 + value : byte
+		const newline = byte === 0x0d || byte === 0x0a
+		if (lexer === 'word' && letter) continue
+		if ((lexer === 'word' && (digit || byte === 0x2d)) || (lexer === 'parameter' && digit)) {
+			if (lexer === 'word') {
+				stop = index
+				negative = byte === 0x2d
+			}
+			parameter = digit ? parameter * 10 + (byte - 0x30) : parameter
+			lexer = 'parameter'
+			continue
+		}
+		if (lexer === 'hex' || lexer === 'nibble') {
+			if (value === undefined) return undefined
+			nibble = value
+			lexer = lexer === 'hex' ? 'nibble' : 'text'
+			if (lexer === 'nibble') continue
+		}
+		if (lexer === 'word' || lexer === 'parameter' || (lexer === 'escape' && newline)) {
+			// A backslash before a line end reads as `\par`.
+			const name = lexer === 'escape' ? 'par' : source.slice(start, lexer === 'word' ? index : stop)
+			const number = lexer === 'parameter' ? (negative ? -parameter : parameter) : undefined
+			const visible = skip === 0 && (destination === 'tag' || (destination === 'body' && !hidden))
+			// The unit's two bytes keep its low 16 bits, so a negative N reads as N + 65536.
+			const unit = name === 'u' ? number : undefined
+			const count = !visible
+				? 0
+				: unit !== undefined || name === 'par' || name === 'line'
+					? 2
+					: name === 'tab'
+						? 1
+						: 0
+			// A code unit decodes as UTF-16LE (1200); CR, LF, and TAB read alike in windows-1252.
+			const codepage = unit !== undefined ? 1200 : 1252
+			lexer = 'text'
+			tokens++
+			if (!html && name === 'fromhtml' && number === 1) html = true
+			else if (!html && (name === 'fromtext' || tokens >= 12)) return undefined
+			if (count > 0 && codepage !== page) {
+				runs.push({ start: written, codepage })
+				page = codepage
+			}
+			if (count > 0)
+				buffer[written] = unit === undefined ? (name === 'tab' ? 0x09 : 0x0d) : unit & 0xff
+			if (count > 1) buffer[written + 1] = unit === undefined ? 0x0a : unit >>> 8
+			written += count
+			if (skip > 0) skip--
+			else if (destination === 'pending') destination = name === 'htmltag' ? 'tag' : 'skip'
+			else if (destination !== 'skip') {
+				switch (name) {
+					case 'ansicpg':
+						if (destination === 'body' && number !== undefined) ansi = number
+						break
+					case 'deff':
+					case 'f':
+						if (destination !== 'tag' && number !== undefined) font = number
+						break
+					case 'fcharset':
+						if (destination === 'fonts' && font !== undefined && number !== undefined) {
+							fonts.push({ font, codepage: resolveCharset(number, ansi) })
+						}
+						break
+					case 'fonttbl':
+						if (destination === 'body') destination = codepages === undefined ? 'fonts' : 'skip'
+						break
+					case 'colortbl':
+					case 'stylesheet':
+					case 'info':
+					case 'filetbl':
+					case 'listtable':
+					case 'listoverridetable':
+					case 'revtbl':
+					case 'rsidtbl':
+					case 'generator':
+					case 'xmlnstbl':
+					case 'pict':
+					case 'object':
+						if (destination === 'body') destination = 'skip'
+						break
+					case 'htmlrtf':
+						if (destination === 'body') hidden = number !== 0
+						break
+					case 'uc':
+						uc = Math.max(0, number ?? 1)
+						break
+					case 'u':
+						if (number !== undefined) skip = uc
+						break
+				}
+			}
+			if (byte === 0x20 || newline) continue
+		}
+		const literal = lexer === 'escape' && (byte === 0x5c || byte === 0x7b || byte === 0x7d)
+		if (lexer === 'escape' && !literal) {
+			if (letter) {
+				start = index
+				parameter = 0
+				lexer = 'word'
+				continue
+			}
+			lexer = byte === 0x27 ? 'hex' : 'text'
+			if (byte === 0x27) continue
+			if (skip > 0) skip--
+			else if (byte === 0x2a && (destination === 'body' || destination === 'fonts')) {
+				destination = 'pending'
+			}
+			continue
+		}
+		lexer = 'text'
+		if (!literal && byte === 0x5c) {
+			lexer = 'escape'
+			continue
+		}
+		if (!literal && byte === 0x7b) {
+			tokens++
+			if ((!html && tokens >= 12) || depth === RTF_MAX_DEPTH) return undefined
+			frame = frames.push({ parent: frame, destination, hidden, font, uc }) - 1
+			depth++
+			skip = 0
+			continue
+		}
+		if (!literal && byte === 0x7d) {
+			const saved: (typeof frames)[number] | undefined =
+				frame === undefined ? undefined : frames[frame]
+			if (saved === undefined) return undefined
+			if (destination === 'fonts' && saved.destination !== 'fonts') {
+				codepages = new Map(fonts.map((entry) => [entry.font, entry.codepage]))
+			}
+			frame = saved.parent
+			destination = saved.destination
+			hidden = saved.hidden
+			font = saved.font
+			uc = saved.uc
+			depth--
+			skip = 0
+			lexer = depth === 0 ? 'end' : 'text'
+			continue
+		}
+		if (!literal && newline) continue
+		if (skip > 0) {
+			skip--
+			continue
+		}
+		if (destination !== 'tag' && (destination !== 'body' || hidden)) continue
+		const codepage =
+			destination === 'tag'
+				? ansi
+				: ((font === undefined ? undefined : codepages?.get(font)) ?? ansi)
+		if (codepage !== page) {
+			runs.push({ start: written, codepage })
+			page = codepage
+		}
+		buffer[written] = decoded
+		written++
+	}
+	if (lexer !== 'end' || !html) return undefined
+	const end = written
+	return runs
+		.map(
+			(run, index) =>
+				decodeText(
+					buffer.subarray(run.start, runs[index + 1]?.start ?? end),
+					resolveCodepage(run.codepage),
+				) ?? '',
+		)
+		.join('')
 }
 
 // === MSGBurner Helpers

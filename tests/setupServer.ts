@@ -22,8 +22,13 @@ import {
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_NEXT_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
+	RTF_COMPRESSED_MAGIC,
+	RTF_DICTIONARY,
+	RTF_MAX_DEPTH,
+	RTF_UNCOMPRESSED_MAGIC,
 	burnCFB,
 	createMSG,
+	extractRTFHTML,
 	isMSGError,
 	isMSGFile,
 	parseMIMEPart,
@@ -662,4 +667,336 @@ export function collectMsgCases(): readonly MatrixCase[] {
 	})
 
 	return cases
+}
+
+// === RTF
+
+/** Lists every lexer state `tests/fixtures/matrices/rtf.md` models, `refused` naming a document `extractRTFHTML` answers `undefined` for. */
+export const RTF_LEXER_STATES: readonly string[] = Object.freeze([
+	'text',
+	'escape',
+	'word',
+	'parameter',
+	'hex',
+	'nibble',
+	'end',
+	'refused',
+])
+
+/** Maps every byte event `tests/fixtures/matrices/rtf.md` models to the byte `collectRTFCases` feeds for it. */
+export const RTF_LEXER_EVENTS: Readonly<Record<string, string>> = Object.freeze({
+	letter: 'q',
+	hexLetter: 'b',
+	digit: '6',
+	minus: '-',
+	space: ' ',
+	newline: '\n',
+	backslash: '\\',
+	open: '{',
+	close: '}',
+	quote: "'",
+	star: '*',
+	other: '!',
+})
+
+/** Maps every depth guard `tests/fixtures/matrices/rtf.md` models to the open groups `collectRTFCases` feeds an event at. */
+export const RTF_LEXER_DEPTHS: Readonly<Record<string, number>> = Object.freeze({
+	zero: 0,
+	outer: 1,
+	inner: 2,
+	full: RTF_MAX_DEPTH,
+})
+
+/** Lists every output `tests/fixtures/matrices/rtf.md` names for the text an event adds to the extracted HTML. */
+export const RTF_LEXER_OUTPUTS: readonly string[] = Object.freeze([
+	'nothing',
+	'byte',
+	'decoded',
+	'break',
+	'ignorable',
+	'refused',
+])
+
+/** Holds the opening of an HTML-encapsulating document that leaves the lexer in `text` at depth 1. */
+const RTF_HTML_HEADER = '{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 '
+
+/** Maps each lexer state to the bytes that reach it from `text` while adding no text. */
+const RTF_STATE_PREFIXES: Readonly<Record<string, string>> = Object.freeze({
+	text: '',
+	escape: '\\',
+	word: '\\zq',
+	parameter: '\\zq5',
+	hex: "\\'",
+	nibble: "\\'4",
+	end: '}',
+	refused: "\\'q",
+})
+
+/**
+ * Lists, per target state, the continuations that identify it: each continuation's extracted text
+ * ends with the paired pattern, or the document refuses when the pattern is `undefined`, and the
+ * text before every match is the same.
+ */
+const RTF_STATE_SIGNATURES: ReadonlyArray<{
+	readonly to: string
+	readonly output: string | undefined
+	readonly checks: ReadonlyArray<readonly [string, RegExp | undefined]>
+}> = Object.freeze([
+	{
+		to: 'text',
+		output: undefined,
+		checks: [
+			['Q', /Q$/u],
+			['7', /7$/u],
+		],
+	},
+	{
+		to: 'escape',
+		output: undefined,
+		checks: [
+			['{', /\{$/u],
+			['Q ', /$/u],
+		],
+	},
+	{
+		to: 'word',
+		output: undefined,
+		checks: [
+			['Q ', /$/u],
+			["'41", /'41$/u],
+		],
+	},
+	{
+		to: 'parameter',
+		output: undefined,
+		checks: [
+			['Q', /Q$/u],
+			['7', /$/u],
+		],
+	},
+	{
+		to: 'hex',
+		output: undefined,
+		checks: [
+			['41', /A$/u],
+			['Q', undefined],
+		],
+	},
+	{
+		to: 'nibble',
+		output: undefined,
+		checks: [
+			['Q', undefined],
+			['1Q', /.Q$/su],
+		],
+	},
+	{
+		to: 'end',
+		output: undefined,
+		checks: [
+			['Q', /$/u],
+			['\\{', /$/u],
+			['\\htmltag Q', /$/u],
+		],
+	},
+	{
+		to: 'refused',
+		output: 'refused',
+		checks: [
+			['Q', undefined],
+			['41', undefined],
+		],
+	},
+	{
+		to: 'text',
+		output: 'ignorable',
+		checks: [
+			['Q', /$/u],
+			['\\b Q', /$/u],
+			['\\htmltag Q', /Q$/u],
+		],
+	},
+])
+
+function readRTFEffect(
+	rtf: string,
+	tail: RegExp | undefined,
+): { readonly held: boolean; readonly effect: string | undefined } {
+	const html = extractRTFHTML(new TextEncoder().encode(rtf))
+	const match = html === undefined || tail === undefined ? null : tail.exec(html)
+	return {
+		held: tail === undefined ? html === undefined : match !== null,
+		effect: match === null ? undefined : match.input.slice(0, match.index),
+	}
+}
+
+function classifyRTFEffect(effect: string | undefined, sample: string): string {
+	if (effect === undefined) return 'refused'
+	if (effect === '') return 'nothing'
+	if (effect === sample) return 'byte'
+	if (effect === '\r\n') return 'break'
+	// The nibble prefix supplies high nibble 4, so the event's hex digit completes byte 0x4N.
+	return /^[0-9a-f]$/u.test(sample) && effect === String.fromCharCode(0x40 | parseInt(sample, 16))
+		? 'decoded'
+		: effect
+}
+
+/**
+ * Observes `extractRTFHTML` at every state, event, and depth cell of `tests/fixtures/matrices/rtf.md`.
+ *
+ * @remarks
+ * Each cell feeds the state's prefix and the event's byte at the depth's open groups, then each
+ * target state's continuations, and observes the one target whose continuations all read as that
+ * state predicts; a cell no target or two targets fit observes the fitting targets joined by `+`.
+ * The output classifies the text the event adds. A document at depth `zero` opens its
+ * encapsulating group after the event, and `end` and `refused` ignore the depth.
+ */
+export function collectRTFCases(): readonly MatrixCase[] {
+	const closers = '}'.repeat(RTF_MAX_DEPTH + 1)
+	return RTF_LEXER_STATES.flatMap((from) =>
+		Object.entries(RTF_LEXER_EVENTS).flatMap(([event, sample]) =>
+			Object.entries(RTF_LEXER_DEPTHS).map(([depth, groups]): MatrixCase => {
+				const open = from === 'end' || from === 'refused' ? 1 : groups
+				const lead = `${RTF_STATE_PREFIXES[from] ?? ''}${sample}`
+				const fits = RTF_STATE_SIGNATURES.flatMap((signature) => {
+					const readings = signature.checks.map(([continuation, tail]) =>
+						readRTFEffect(
+							open === 0
+								? `${lead}${continuation}${RTF_HTML_HEADER}${closers}`
+								: `${RTF_HTML_HEADER}${'{'.repeat(open - 1)}${lead}${continuation}${closers}`,
+							tail,
+						),
+					)
+					const effects = [
+						...new Set(readings.flatMap(({ effect }) => (effect === undefined ? [] : [effect]))),
+					]
+					return readings.every(({ held }) => held) && effects.length <= 1
+						? [
+								{
+									to: signature.to,
+									output: signature.output ?? classifyRTFEffect(effects[0], sample),
+								},
+							]
+						: []
+				})
+				return {
+					label: `${from}/${event}/${depth}`,
+					subject: { from, event, depth },
+					observed: {
+						to: fits.map(({ to }) => to).join('+'),
+						output: fits.map(({ output }) => output).join('+'),
+					},
+				}
+			}),
+		),
+	)
+}
+
+/**
+ * Computes the MS-OXRTFCP CRC of compressed RTF content bit by bit, a route independent of
+ * `RTF_CRC_TABLE`.
+ */
+export function computeRTFCRC(content: Uint8Array): number {
+	return (
+		content.reduce(
+			(crc, byte) =>
+				Array.from({ length: 8 }).reduce<number>(
+					(value) => (value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1),
+					(crc ^ byte) >>> 0,
+				),
+			0,
+		) >>> 0
+	)
+}
+
+/**
+ * Frames compressed RTF content in its 16-byte header: `COMPSIZE` from the content length, the
+ * given `RAWSIZE` and `COMPTYPE`, and a CRC of 0 for `MELA` and the {@link computeRTFCRC} CRC
+ * otherwise.
+ */
+export function frameCompressedRTF(
+	content: Uint8Array,
+	raw: number,
+	magic: number = RTF_COMPRESSED_MAGIC,
+): Uint8Array {
+	const body = new Uint8Array(16 + content.length)
+	const view = new DataView(body.buffer)
+	view.setUint32(0, content.length + 12, true)
+	view.setUint32(4, raw, true)
+	view.setUint32(8, magic, true)
+	view.setUint32(12, magic === RTF_UNCOMPRESSED_MAGIC ? 0 : computeRTFCRC(content), true)
+	body.set(content, 16)
+	return body
+}
+
+/**
+ * Builds a compressed RTF body that decompresses to the given RTF bytes: `MELA` content of the
+ * bytes themselves for {@link RTF_UNCOMPRESSED_MAGIC}, and for any other `COMPTYPE` content of
+ * literal tokens closed by the end reference.
+ */
+export function buildCompressedRTF(
+	rtf: Uint8Array,
+	magic: number = RTF_COMPRESSED_MAGIC,
+): Uint8Array {
+	const end = (RTF_DICTIONARY.length + rtf.length) % 4096
+	return frameCompressedRTF(
+		magic === RTF_UNCOMPRESSED_MAGIC
+			? rtf
+			: Uint8Array.from(
+					Array.from({ length: rtf.length + 1 }, (_, index) => [
+						...(index % 8 === 0 ? [rtf.length - index < 8 ? 1 << (rtf.length - index) : 0] : []),
+						...(index === rtf.length ? [end >>> 4, (end & 0x0f) << 4] : [rtf[index] ?? 0]),
+					]).flat(),
+				),
+		rtf.length,
+		magic,
+	)
+}
+
+/**
+ * Builds a `.msg` file whose root carries each given HTML source: the string PidTagHtml, the binary
+ * PidTagHtml, PidTagRtfCompressed, and PidTagInternetCodepage in the root property stream.
+ */
+export function buildHTMLMessage(parts: {
+	readonly bodyHTML?: string
+	readonly html?: Uint8Array
+	readonly compressedRTF?: Uint8Array
+	readonly internetCodepage?: number
+}): Uint8Array {
+	const properties = new Uint8Array(48)
+	const view = new DataView(properties.buffer)
+	view.setUint32(32, 0x3fde0003, true)
+	view.setUint32(36, 0x06, true)
+	view.setInt32(40, parts.internetCodepage ?? 0, true)
+	const text = parts.bodyHTML ?? ''
+	const streams: ReadonlyArray<readonly [string, Uint8Array | undefined]> = [
+		[
+			'__substg1.0_1013001F',
+			parts.bodyHTML === undefined
+				? undefined
+				: Uint8Array.from(
+						Array.from({ length: text.length }, (_, index) => text.charCodeAt(index)).flatMap(
+							(unit) => [unit & 0xff, unit >>> 8],
+						),
+					),
+		],
+		['__substg1.0_10130102', parts.html],
+		['__substg1.0_10090102', parts.compressedRTF],
+		['__properties_version1.0', parts.internetCodepage === undefined ? undefined : properties],
+	]
+	const present = streams.flatMap(([name, bytes]) => (bytes === undefined ? [] : [{ name, bytes }]))
+	return burnCFB([
+		{
+			name: 'Root Entry',
+			category: MSG_CATEGORY_ROOT,
+			length: 0,
+			children: present.map((_, index) => index + 1),
+		},
+		...present.map(({ name, bytes }) => ({
+			name,
+			category: MSG_CATEGORY_DOCUMENT,
+			length: bytes.length,
+			provider: () => bytes,
+		})),
+	])
 }
