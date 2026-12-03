@@ -14,7 +14,9 @@ import {
 	MSG_CATEGORY_DOCUMENT,
 	MSG_CATEGORY_ROOT,
 	MSG_DIRECTORY_ENTRY_SIZE,
-	MSG_END_OF_CHAIN,
+	MSG_BURNER_DIFAT_HEADER_SLOTS,
+	MSG_BURNER_INTS_PER_SECTOR,
+	MSG_MINI_SECTOR_SIZE,
 	MSG_MINI_STREAM_CUTOFF,
 	MSG_SECTOR_SIZE,
 	parseMIMEPart,
@@ -297,35 +299,195 @@ describe('burnCFB — structurally invalid entries (never a raw TypeError)', () 
 	})
 })
 
-describe('burnCFB — DIFAT allocation boundary', () => {
-	it('includes DIFAT sectors in the FAT fixed point', () => {
+describe('burnCFB — allocation boundaries (round-trip)', () => {
+	// A directory sector holds `perDirectory` entries, a FAT sector links `perFat` data sectors
+	// (one slot is the chain link), and a mini-FAT sector holds `perMiniFat` mini-sector links.
+	// Each row states the sector counts its layout must produce, derived from the constants, and
+	// its sizes follow from those counts: `links` is every sector the FAT chains besides FAT and
+	// DIFAT sectors themselves.
+	const perDirectory = MSG_SECTOR_SIZE / MSG_DIRECTORY_ENTRY_SIZE
+	const perFat = MSG_BURNER_INTS_PER_SECTOR - 1
+	const perMiniFat = MSG_BURNER_INTS_PER_SECTOR
+	const cutoffSectors = MSG_MINI_STREAM_CUTOFF / MSG_SECTOR_SIZE
+	const miniDataFull = (perMiniFat * MSG_MINI_SECTOR_SIZE) / MSG_SECTOR_SIZE
+	const headerFat = MSG_BURNER_DIFAT_HEADER_SLOTS
+	const difatFull = headerFat + perFat
+	const rootDocuments = ['__substg1.0_0037001F', '__substg1.0_0C1A001F']
+	const headerLinks = headerFat * perFat
+	const fullLinks = difatFull * perFat - 1
+
+	const rows = [
+		{
+			label: 'a directory filling one sector',
+			sizes: [MSG_MINI_STREAM_CUTOFF],
+			empties: perDirectory - 3,
+			links: 1 + cutoffSectors,
+			fat: 1,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a directory spilling into a second sector',
+			sizes: [MSG_MINI_STREAM_CUTOFF],
+			empties: perDirectory - 2,
+			links: 2 + cutoffSectors,
+			fat: 1,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a stream one byte under the mini-stream cutoff',
+			sizes: [MSG_MINI_STREAM_CUTOFF - 1],
+			empties: 0,
+			links: 1 + 1 + cutoffSectors,
+			fat: 1,
+			difat: 0,
+			miniFat: 1,
+		},
+		{
+			label: 'a stream at the mini-stream cutoff',
+			sizes: [MSG_MINI_STREAM_CUTOFF],
+			empties: 0,
+			links: 1 + cutoffSectors,
+			fat: 1,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a mini-FAT filling one sector',
+			sizes: [
+				MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE,
+				MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE,
+				perMiniFat * MSG_MINI_SECTOR_SIZE - 2 * (MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE),
+			],
+			empties: 0,
+			links: Math.ceil((1 + 2 * 3) / perDirectory) + 1 + miniDataFull,
+			fat: 1,
+			difat: 0,
+			miniFat: 1,
+		},
+		{
+			label: 'a mini-FAT spilling into a second sector',
+			sizes: [
+				MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE,
+				MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE,
+				perMiniFat * MSG_MINI_SECTOR_SIZE -
+					2 * (MSG_MINI_STREAM_CUTOFF - MSG_MINI_SECTOR_SIZE) +
+					MSG_MINI_SECTOR_SIZE,
+			],
+			empties: 0,
+			links: Math.ceil((1 + 2 * 3) / perDirectory) + 2 + miniDataFull + 1,
+			fat: 1,
+			difat: 0,
+			miniFat: 2,
+		},
+		{
+			label: 'a FAT of one sector',
+			sizes: [(perFat - 1) * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: perFat,
+			fat: 1,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a FAT grown to two sectors',
+			sizes: [perFat * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: perFat + 1,
+			fat: 2,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a FAT at the header DIFAT capacity',
+			sizes: [(headerLinks - 1) * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: headerLinks,
+			fat: headerFat,
+			difat: 0,
+			miniFat: 0,
+		},
+		{
+			label: 'a FAT one sector past the header DIFAT capacity',
+			sizes: [headerLinks * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: headerLinks + 1,
+			fat: headerFat + 1,
+			difat: 1,
+			miniFat: 0,
+		},
+		{
+			label: 'a first DIFAT sector exactly full',
+			sizes: [(fullLinks - 1) * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: fullLinks,
+			fat: difatFull,
+			difat: 1,
+			miniFat: 0,
+		},
+		{
+			label: 'a FAT one sector past the first DIFAT sector',
+			sizes: [fullLinks * MSG_SECTOR_SIZE],
+			empties: 0,
+			links: fullLinks + 1,
+			fat: difatFull + 1,
+			difat: 2,
+			miniFat: 0,
+		},
+	]
+
+	it.each(rows)('round-trips $label', (row) => {
+		const payloads = row.sizes.map((size, index) =>
+			Uint8Array.from({ length: size }, (_, offset) => (offset * 7 + index * 13 + 3) % 251),
+		)
+		// Entries sit in the order the parser re-emits them (shorter names first), so a re-burn
+		// keeps every entry index and the fields compare equal.
+		const first = 1 + row.empties
+		const attachments = payloads.flatMap((payload, index): MSGBurnerEntry[] => [
+			{
+				name: `__attach_version1.0_#${String(index).padStart(8, '0')}`,
+				category: MSG_CATEGORY_DIRECTORY,
+				children: [first + index * 2 + 1],
+				length: 0,
+			},
+			{
+				name: '__substg1.0_37010102',
+				category: MSG_CATEGORY_DOCUMENT,
+				provider: readPayload.bind(undefined, payload),
+				length: payload.length,
+			},
+		])
+		const empties = rootDocuments
+			.slice(0, row.empties)
+			.map((name): MSGBurnerEntry => ({ name, category: MSG_CATEGORY_DOCUMENT, length: 0 }))
+		const children = [
+			...empties.map((_, index) => 1 + index),
+			...payloads.map((_, index) => first + index * 2),
+		]
 		const entries: MSGBurnerEntry[] = [
-			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
-			{ name: 'Large', category: MSG_CATEGORY_DOCUMENT, length: 8_322_560 },
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children, length: 0 },
+			...empties,
+			...attachments,
 		]
 
 		const binary = burnCFB(entries)
 		const view = new DataView(binary.buffer, binary.byteOffset, binary.byteLength)
+		const parsed = new MSG(binary)
+		const mismatches = payloads.map((payload, index) => {
+			const bytes = parsed.attachment(index).bytes
+			return bytes.length === payload.length
+				? bytes.findIndex((byte, offset) => byte !== payload[offset])
+				: payload.length
+		})
 
-		expect(view.getInt32(0x2c, true)).toBe(129)
-		expect(view.getInt32(0x44, true)).toBeGreaterThanOrEqual(0)
-		expect(() => new MSG(binary)).not.toThrow()
-	})
-
-	it('terminates an exactly full final DIFAT sector', () => {
-		const entries: MSGBurnerEntry[] = [
-			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
-			{ name: 'Large', category: MSG_CATEGORY_DOCUMENT, length: 15_280_128 },
-		]
-
-		const binary = burnCFB(entries)
-		const view = new DataView(binary.buffer, binary.byteOffset, binary.byteLength)
-		const firstDifatSector = view.getInt32(0x44, true)
-		const finalLink =
-			MSG_SECTOR_SIZE * (1 + firstDifatSector) + (MSG_SECTOR_SIZE - Int32Array.BYTES_PER_ELEMENT)
-
-		expect(view.getInt32(0x2c, true)).toBe(236)
-		expect(view.getInt32(finalLink, true)).toBe(MSG_END_OF_CHAIN)
+		expect(parsed.fields?.attachments?.length).toBe(payloads.length)
+		expect(mismatches).toEqual(payloads.map(() => -1))
+		expect(new MSG(parsed.burn()).fields).toEqual(parsed.fields)
+		expect(view.getInt32(0x2c, true)).toBe(row.fat)
+		expect(view.getInt32(0x48, true)).toBe(row.difat)
+		expect(view.getInt32(0x40, true)).toBe(row.miniFat)
+		expect(binary.length).toBe(MSG_SECTOR_SIZE * (1 + row.links + row.fat + row.difat))
 	})
 })
 
