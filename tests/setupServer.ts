@@ -14,6 +14,7 @@ import {
 	MSG_CATEGORY_DOCUMENT,
 	MSG_CATEGORY_ROOT,
 	MSG_DIRECTORY_ENTRY_SIZE,
+	MSG_FILE_HEADER,
 	MSG_HEADER_BAT_COUNT_OFFSET,
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_PROPERTY_START_OFFSET,
@@ -26,6 +27,8 @@ import {
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_NEXT_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
+	MSG_S_BIG_BLOCK_MARK,
+	MSG_SECTOR_SIZE,
 	RTF_COMPRESSED_MAGIC,
 	RTF_DICTIONARY,
 	RTF_MAX_DEPTH,
@@ -1208,6 +1211,48 @@ export function embedMessage(
 }
 
 /**
+ * Builds an attachment that embeds a message whose property stream holds `stream` as given, in
+ * place of the 24-byte header and entries {@link embedMessage} writes, beside the message's value
+ * streams.
+ */
+export function embedPropertyStream(
+	stream: Uint8Array,
+	streams: ReadonlyArray<readonly [number, Uint8Array]> = [],
+): MessageFixture {
+	return {
+		properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(5)]],
+		nodes: [
+			{
+				name: '__substg1.0_3701000D',
+				children: [
+					{ name: '__properties_version1.0', bytes: stream },
+					...buildMessageNodes({ streams }, 0).filter(
+						(node) => node.name !== '__properties_version1.0',
+					),
+				],
+			},
+		],
+	}
+}
+
+/**
+ * Builds a 1024-byte compound file whose header names sector 0 as its one FAT sector and as the
+ * start of the directory chain, with each `[sector, next]` link written into that FAT and every
+ * other link free.
+ */
+export function buildChainFile(links: ReadonlyArray<readonly [number, number]>): Uint8Array {
+	const bytes = new Uint8Array(2 * MSG_SECTOR_SIZE).fill(0xff, MSG_SECTOR_SIZE)
+	const view = new DataView(bytes.buffer)
+	bytes.set(MSG_FILE_HEADER, 0)
+	view.setUint8(30, MSG_S_BIG_BLOCK_MARK)
+	view.setInt32(MSG_HEADER_BAT_COUNT_OFFSET, 1, true)
+	view.setInt32(MSG_HEADER_PROPERTY_START_OFFSET, 0, true)
+	view.setInt32(MSG_HEADER_BAT_START_OFFSET, 0, true)
+	for (const [sector, next] of links) view.setInt32(MSG_SECTOR_SIZE + 4 * sector, next, true)
+	return bytes
+}
+
+/**
  * Lists the naming cases of an embedding attachment, each row the case, the attachment's own
  * streams, the embedded message's subject, and the name the attachment reads.
  */
@@ -1312,6 +1357,8 @@ export function buildNameStorage(
  * @remarks
  * - `embeddings` — the sibling attachments, each embedding a message whose property stream holds
  *   its 24-byte header alone
+ * - `properties` — the byte length of each embedded message's property stream, written as zeros
+ *   through {@link embedPropertyStream}; the 24-byte header when absent
  * - `named` — the byte length of the storage's string stream, beside its empty GUID and entry
  *   streams
  * - `empty` — the zero-length streams the storage carries beside those three
@@ -1323,6 +1370,7 @@ export function buildNameStorage(
  */
 export interface BurnFixture {
 	readonly embeddings: number
+	readonly properties?: number
 	readonly named: number
 	readonly empty: number
 	readonly body?: number
@@ -1348,6 +1396,11 @@ export const BURN_EDGES: ReadonlyArray<readonly [string, BurnFixture, BurnFixtur
 			{ embeddings: 128, named: 94092, empty: 0, body: 8577, codepage: 1252 },
 		],
 		[
+			'a body stream and property streams shorter than the 24-byte header',
+			{ embeddings: 128, properties: 16, named: 94108, empty: 0, body: 8576 },
+			{ embeddings: 128, properties: 16, named: 94108, empty: 0, body: 8577 },
+		],
+		[
 			'a custom storage attachment',
 			{ embeddings: 128, named: 94617, empty: 0, storage: 8680 },
 			{ embeddings: 128, named: 94617, empty: 0, storage: 8681 },
@@ -1368,13 +1421,15 @@ export function buildBurnFile(fixture: BurnFixture): Uint8Array {
 				? []
 				: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(fixture.codepage)]],
 		attachments: [
-			...Array.from({ length: fixture.embeddings }, (_, index) =>
-				embedMessage(
+			...Array.from({ length: fixture.embeddings }, (_, index) => {
+				const streams: ReadonlyArray<readonly [number, Uint8Array]> =
 					index === 0 && fixture.body !== undefined
-						? { streams: [[PROPERTY_TAGS.body, new Uint8Array(fixture.body)]] }
-						: {},
-				),
-			),
+						? [[PROPERTY_TAGS.body, new Uint8Array(fixture.body)]]
+						: []
+				return fixture.properties === undefined
+					? embedMessage({ streams })
+					: embedPropertyStream(new Uint8Array(fixture.properties), streams)
+			}),
 			...(fixture.storage === undefined ? [] : [custom]),
 		],
 		nodes: [
@@ -1400,14 +1455,16 @@ export function buildBurnFile(fixture: BurnFixture): Uint8Array {
  * Each embedded burn writes one directory record for its root entry, the embedded message's
  * property stream, the copied `__nameid_version1.0` storage, its three tables, and each of its
  * `empty` streams. Its streams carry the property stream widened from the 24-byte embedded header
- * to the 32-byte top-level one, plus the 16-byte codepage property when the root carries a
- * codepage, and the `named` string bytes. The first burn also writes the `body` stream and its
- * record. The `afStorage` attachment's burn writes three records, for its root entry, its 24-byte
- * property stream, and its `Contents` stream, and the stream bytes of both.
+ * to the 32-byte top-level one, a stream shorter than that header widened from 24 bytes, plus the
+ * 16-byte codepage property when the root carries a codepage, and the `named` string bytes. The
+ * first burn also writes the `body` stream and its record. The `afStorage` attachment's burn writes
+ * three records, for its root entry, its 24-byte property stream, and its `Contents` stream, and
+ * the stream bytes of both.
  */
 export function computeBurnVolume(fixture: BurnFixture): number {
 	const records = 6 + fixture.empty
-	const properties = fixture.codepage === undefined ? 32 : 48
+	const properties =
+		Math.max(fixture.properties ?? 24, 24) + (fixture.codepage === undefined ? 8 : 24)
 	const body = fixture.body === undefined ? 0 : MSG_DIRECTORY_ENTRY_SIZE + fixture.body
 	const storage =
 		fixture.storage === undefined ? 0 : 3 * MSG_DIRECTORY_ENTRY_SIZE + 24 + fixture.storage

@@ -6,7 +6,7 @@
  * @remarks
  * - `UNSUPPORTED` — the input is not a recognized MSG/EML format
  * - `MALFORMED` — the input claims a recognized format but is structurally invalid
- * - `CYCLE` — a sector chain revisits a sector, the directory tree reaches an entry twice, or a directory or MIME structure nests past its depth bound
+ * - `CYCLE` — a sector chain revisits a sector or names more sectors than the file has, a storage's sibling tree names one index twice, the directory tree reaches an entry twice, or a directory or MIME structure nests past its depth bound
  * - `RANGE` — a computed offset, length, index, or burn volume falls outside the valid bounds, or the input's buffer is detached or resized below the input's span
  * - `BURN` — the CFB binary writer could not reconstitute the entry list
  */
@@ -508,10 +508,11 @@ export interface MSGInterface {
 	 * display name with `.msg` appended, and `FALLBACK_ATTACHMENT_NAME`. When the embedded message
 	 * carries no `PidTagMessageCodepage` of its own and a storage that holds it does, the burn
 	 * appends that codepage to the standalone file's property stream, so the file decodes its
-	 * `PT_STRING8` values as the parse did; a codepage that only `options.encoding` supplies is
-	 * never written. An attachment that holds that storage without embedding a message burns the
-	 * storage as its own compound file. Every other attachment reads its `entry` stream, or zero
-	 * bytes when it has none.
+	 * `PT_STRING8` values as the parse did when the embedded property stream holds whole 16-byte
+	 * entries and no zero tag; a codepage that only `options.encoding` supplies is never written.
+	 * An attachment that holds that storage without embedding a message burns the storage as its
+	 * own compound file. Every other attachment reads its `entry` stream, or zero bytes when it has
+	 * none.
 	 *
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content

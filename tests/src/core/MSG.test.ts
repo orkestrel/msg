@@ -40,6 +40,7 @@ import {
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
 	buildBurnFile,
+	buildChainFile,
 	buildCompoundFile,
 	buildCompressedRTF,
 	buildHTMLMessage,
@@ -47,6 +48,7 @@ import {
 	buildNameStorage,
 	computeBurnVolume,
 	embedMessage,
+	embedPropertyStream,
 	encodeFileTimeValue,
 	encodeFixedValue,
 	encodeNameString,
@@ -209,6 +211,76 @@ describe('MSG — embedded messages', () => {
 		expect(isMSGFile(view)).toBe(true)
 		expect(new MSG(kept.bytes).chain.messages[0]?.subject).toBe(msg.chain.messages[1]?.subject)
 	})
+
+	it.each([0, 16, 23])(
+		'burns an embedded message whose property stream holds %i bytes, short of its 24-byte header, as a file that parses to its subject',
+		(length) => {
+			const bytes = buildMessageFile({
+				attachments: [
+					embedPropertyStream(new Uint8Array(length).fill(0x11), [
+						[PROPERTY_TAGS.subject, encodeUnicodeValue('Embedded')],
+					]),
+				],
+			})
+			const burned = new MSG(bytes).attachment(0).bytes
+
+			expect(isMSGFile(new DataView(burned.buffer, burned.byteOffset, burned.byteLength))).toBe(
+				true,
+			)
+			expect(new MSG(burned).fields?.subject).toBe('Embedded')
+		},
+	)
+
+	it.each([0, 16, 23])(
+		'keeps the embedding attachment whose property stream holds %i bytes among the root attachments as the file attachment() burns',
+		(length) => {
+			const msg = new MSG(
+				buildMessageFile({
+					attachments: [
+						embedPropertyStream(new Uint8Array(length).fill(0x11), [
+							[PROPERTY_TAGS.subject, encodeUnicodeValue('Embedded')],
+						]),
+					],
+				}),
+			)
+			const kept = msg.chain.messages[0]?.attachments ?? []
+
+			expect(msg.chain.messages).toHaveLength(2)
+			expect(kept).toHaveLength(1)
+			expect(kept[0]?.bytes).toStrictEqual(msg.attachment(0).bytes)
+		},
+	)
+
+	it.each([
+		[0, 32],
+		[16, 32],
+		[23, 32],
+		[24, 32],
+		[40, 48],
+	])(
+		'declares the burned property stream of an embedded message whose stream holds %i bytes at %i bytes',
+		(length, size) => {
+			const burned = new MSG(
+				buildMessageFile({
+					attachments: [
+						embedPropertyStream(new Uint8Array(length).fill(0x11), [
+							[PROPERTY_TAGS.subject, encodeUnicodeValue('Embedded')],
+						]),
+					],
+				}),
+			).attachment(0).bytes
+			const name = Buffer.from('__properties_version1.0', 'utf16le')
+			const entry = Buffer.from(burned).indexOf(name)
+
+			expect([entry % 128, Buffer.from(burned).lastIndexOf(name)]).toEqual([0, entry])
+			expect(
+				new DataView(burned.buffer, burned.byteOffset).getUint32(
+					entry + MSG_PROP_SIZE_OFFSET,
+					true,
+				),
+			).toBe(size)
+		},
+	)
 
 	it('chains two levels of embedding and two sibling embedded messages depth-first in document order', () => {
 		const bytes = buildMessageFile({
@@ -479,6 +551,26 @@ describe('MSG — codepage of PT_STRING8 values', () => {
 		expect(standalone?.messageCodepage).toBe(1251)
 		expect(Buffer.from(bytes).indexOf(Buffer.from(entry))).toBeGreaterThan(0)
 	})
+
+	it.each([0, 16, 23])(
+		'burns an embedded message whose property stream holds %i bytes as a file that names the codepage it inherits',
+		(length) => {
+			const msg = new MSG(
+				buildMessageFile({
+					properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1251)]],
+					attachments: [
+						embedPropertyStream(new Uint8Array(length).fill(0x11), [
+							[PROPERTY_TAGS.subjectString8, cyrillic],
+						]),
+					],
+				}),
+			)
+			const standalone = new MSG(msg.attachment(0).bytes).fields
+
+			expect(msg.chain.messages[1]?.subject).toBe('Привет')
+			expect([standalone?.messageCodepage, standalone?.subject]).toEqual([1251, 'Привет'])
+		},
+	)
 
 	it('burns an embedded message that carries its own codepage with that codepage alone', () => {
 		const standalone = new MSG(new MSG(codepage1251).attachment(2).bytes).fields
@@ -753,6 +845,34 @@ describe('MSG — a FAT sector chain that points back at itself', () => {
 		expect(isMSGError(thrown) && (thrown.code === 'CYCLE' || thrown.code === 'MALFORMED')).toBe(
 			true,
 		)
+	})
+})
+
+describe('MSG — a directory chain that names more sectors than the file has', () => {
+	it('throws MSGError CYCLE with the file sector count as its limit for a chain of distinct sectors past that count', () => {
+		const thrown = captureError(
+			() =>
+				new MSG(
+					buildChainFile([
+						[0, 1],
+						[1, 2],
+					]),
+				),
+		)
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'CYCLE',
+			{ limit: 2 },
+		])
+	})
+
+	it('throws MSGError MALFORMED naming the sector for a chain that links past the file within that count', () => {
+		const thrown = captureError(() => new MSG(buildChainFile([[0, 2]])))
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'MALFORMED',
+			{ sector: 2, totalSectors: 2 },
+		])
 	})
 })
 

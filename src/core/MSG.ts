@@ -372,12 +372,13 @@ export class MSG implements MSGInterface {
 				attachment.nested?.messageCodepage === undefined
 					? (attachment.messageCodepage ?? codepage)
 					: undefined
-			const padded = (storage.children ?? []).filter((index) => {
+			const padded = (storage.children ?? []).reduce((sum, index) => {
 				const child = this.#properties[index]
 				return child?.category === MSG_CATEGORY_DOCUMENT && child.name === '__properties_version1.0'
-			}).length
-			const copied =
-				attachment.embedded === true ? named + padded * (inherited === undefined ? 8 : 24) : 0
+					? sum + this.#paddedLength(child, inherited) - child.size
+					: sum
+			}, 0)
+			const copied = attachment.embedded === true ? named + padded : 0
 			const nested =
 				attachment.nested === undefined
 					? 0
@@ -1336,7 +1337,7 @@ export class MSG implements MSGInterface {
 					provider: padded
 						? this.#readPaddedEntry.bind(this, child, codepage)
 						: this.#readEntry.bind(this, child),
-					length: padded ? child.size + (codepage === undefined ? 8 : 24) : child.size,
+					length: padded ? this.#paddedLength(child, codepage) : child.size,
 				}
 			})
 		// an embedded message carries no __nameid_version1.0 of its own, so a standalone burn takes the root's
@@ -1380,11 +1381,17 @@ export class MSG implements MSGInterface {
 		}
 	}
 
-	// widens an embedded message's 24-byte property header to the top-level 32 bytes, then appends
-	// PidTagMessageCodepage (0x3FFD0003, PT_LONG, flags readable and writable) when `codepage` is set
+	// the bytes #readPaddedEntry returns for `entry`: its 32-byte header, its entries, and the codepage entry
+	#paddedLength(entry: MSGDirectoryEntry, codepage: number | undefined): number {
+		return Math.max(entry.size, 24) + (codepage === undefined ? 8 : 24)
+	}
+
+	// widens an embedded message's 24-byte property header to the top-level 32 bytes, zero-filling a
+	// header the stream cuts short, then appends PidTagMessageCodepage (0x3FFD0003, PT_LONG, flags
+	// readable and writable) when `codepage` is set
 	#readPaddedEntry(entry: MSGDirectoryEntry, codepage: number | undefined): Uint8Array {
 		const source = this.#readEntry(entry)
-		const target = new Uint8Array(source.length + (codepage === undefined ? 8 : 24))
+		const target = new Uint8Array(this.#paddedLength(entry, codepage))
 		target.set(source.subarray(0, 24), 0)
 		target.set(source.subarray(24), 32)
 		if (codepage !== undefined) {

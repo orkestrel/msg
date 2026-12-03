@@ -24,6 +24,7 @@ import {
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
 	buildBurnFile,
+	buildChainFile,
 	buildCompoundFile,
 	buildMessageFile,
 	buildMessageNodes,
@@ -31,6 +32,7 @@ import {
 	collectCompoundEntries,
 	computeBurnVolume,
 	embedMessage,
+	embedPropertyStream,
 	encodeFileTimeValue,
 	encodeFixedValue,
 	encodeMicrosoftUUID,
@@ -492,6 +494,57 @@ describe('embedMessage', () => {
 	})
 })
 
+describe('embedPropertyStream', () => {
+	it('builds an afEmbeddedMessage attachment whose embedded storage holds the given property stream and value streams', () => {
+		const stream = new Uint8Array(16).fill(0x11)
+		const attachment = embedPropertyStream(stream, [
+			[PROPERTY_TAGS.subject, encodeUnicodeValue('Inner')],
+		])
+		const storage = attachment.nodes?.[0]
+
+		expect(attachment.properties?.map(([tag, value]) => [tag, Array.from(value)])).toEqual([
+			[0x37050003, [5, 0, 0, 0, 0, 0, 0, 0]],
+		])
+		expect(storage?.name).toBe('__substg1.0_3701000D')
+		expect(storage?.children?.map((node) => node.name)).toEqual([
+			'__properties_version1.0',
+			'__substg1.0_0037001F',
+		])
+		expect(storage?.children?.[0]?.bytes).toBe(stream)
+		expect(embedPropertyStream(stream).nodes?.[0]?.children).toHaveLength(1)
+	})
+
+	it('builds an embedding the parser chains as a message when the stream holds the 24-byte header', () => {
+		const bytes = buildMessageFile({
+			attachments: [
+				embedPropertyStream(new Uint8Array(24), [
+					[PROPERTY_TAGS.subject, encodeUnicodeValue('Inner')],
+				]),
+			],
+		})
+
+		expect(new MSG(bytes).chain.messages.map((message) => message.subject)).toEqual(['', 'Inner'])
+	})
+})
+
+describe('buildChainFile', () => {
+	it('writes a 1024-byte compound file whose one FAT sector opens the directory chain and holds the given links', () => {
+		const bytes = buildChainFile([
+			[0, 1],
+			[1, 2],
+		])
+		const view = new DataView(bytes.buffer)
+
+		expect(bytes.length).toBe(1024)
+		expect(isMSGFile(view)).toBe(true)
+		expect([0x2c, 0x30, 0x4c].map((offset) => view.getInt32(offset, true))).toEqual([1, 0, 0])
+		expect([0, 1, 2, 127].map((sector) => view.getInt32(512 + 4 * sector, true))).toEqual([
+			1, 2, -1, -1,
+		])
+		expect(new DataView(buildChainFile([[0, 2]]).buffer).getInt32(512, true)).toBe(2)
+	})
+})
+
 describe('EMBEDDED_NAMES', () => {
 	it('lists one naming case per source, ending at the fallback name', () => {
 		expect(EMBEDDED_NAMES.map((row) => row[3])).toEqual([
@@ -587,6 +640,20 @@ describe('buildBurnFile', () => {
 		)
 	})
 
+	it('embeds each message through its declared property stream length when the fixture declares one', () => {
+		expect(
+			buildBurnFile({ embeddings: 2, properties: 16, named: 0, empty: 0, body: 5 }),
+		).toStrictEqual(
+			buildMessageFile({
+				attachments: [
+					embedPropertyStream(new Uint8Array(16), [[PROPERTY_TAGS.body, new Uint8Array(5)]]),
+					embedPropertyStream(new Uint8Array(16)),
+				],
+				nodes: [buildNameStorage([], new Uint8Array(0))],
+			}),
+		)
+	})
+
 	it('builds no body stream and no root codepage when the fixture declares neither', () => {
 		expect(buildBurnFile({ embeddings: 1, named: 0, empty: 0 })).toStrictEqual(
 			buildMessageFile({
@@ -608,6 +675,18 @@ describe('computeBurnVolume', () => {
 		expect(computeBurnVolume({ embeddings: 0, named: 10, empty: 3 })).toBe(0)
 		// the custom storage burn: 3 records × 128 + a 24-byte property stream + 7 Contents bytes
 		expect(computeBurnVolume({ embeddings: 0, named: 10, empty: 3, storage: 7 })).toBe(415)
+	})
+
+	it('widens a property stream shorter than the 24-byte header from 24 bytes and a longer one from its length', () => {
+		const fixture = { embeddings: 2, named: 10, empty: 3, body: 5 }
+
+		expect(
+			[0, 16, 23, 24].map((properties) => computeBurnVolume({ ...fixture, properties })),
+		).toEqual([2521, 2521, 2521, 2521])
+		// 2 × (9 records × 128 + 40 + 8 + 10) + (128 + 5)
+		expect(computeBurnVolume({ ...fixture, properties: 40 })).toBe(2553)
+		// a 16-byte stream under a root codepage: 24 + 24 bytes per property stream
+		expect(computeBurnVolume({ ...fixture, properties: 16, codepage: 1251 })).toBe(2553)
 	})
 })
 
