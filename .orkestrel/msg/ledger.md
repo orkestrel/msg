@@ -11,3 +11,4 @@
 | 2026-12-03 | U1: R1, R2, R9 parser, R10 `readUTF16String`, R11, R15, and the odd name-size repair | opus, Claude Opus 5.5, objective lane | 0774a6f |
 | 2026-12-03 | Scope: msg works with `@orkestrel/html` as markdown does; codec's slow walks improved | user | § HTML layer; the codec campaign plan |
 | 2026-12-03 | html-subjective and html-objective: HTML layer design round, rows H1 to H8 | planner, Claude Opus 5.5 | the HTML layer reconciliation commit |
+| 2026-12-03 | Reconciliation: H1 to H8 ruled, U9-0 and U9 added, R18 host floor found, three html defects routed to the html campaign | Orchestrator, Claude Opus 5.5 | `tmp/probes/html-layer.ts`, this plan |

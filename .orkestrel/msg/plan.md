@@ -21,9 +21,9 @@ Make `@orkestrel/msg` parse real-world `.eml` and `.msg` mail correctly and comp
 ## Bounds
 
 - Contract: the `@orkestrel/msg` core barrel, its types in `src/core/types.ts`, and `guides/msg.md`.
-- Hosts: Node 22.12 or later and the browsers the `core` environment serves. The host's `TextDecoder` is a dependency the package does not own: the contract states what a decode does when the host lacks a label.
+- Hosts: Node 22.18 or later (R18) and the browsers the `core` environment serves. The host's `TextDecoder` is a dependency the package does not own: the contract states what a decode does when the host lacks a label.
 - Inputs are untrusted: every malformed input ends in a typed `MSGError` or a documented lossy result, never a raw `RangeError` or `TypeError`, a hang, or a superlinear cost.
-- Out of bounds: writing `.eml`, sending mail, S/MIME and PGP, TNEF (`winmail.dat`) decoding, and rendering HTML.
+- Out of bounds: writing `.eml`, sending mail, S/MIME and PGP, TNEF (`winmail.dat`) decoding, and parsing, sanitizing, or serializing HTML, which `@orkestrel/html` owns; msg owns the projections of a message onto html's AST and out through html's sanitize floor.
 
 ## Claims
 
@@ -48,6 +48,7 @@ The row set is fixed at the design reconciliation (2026-12-03, lanes `design-sub
 | R15 | `parseMIMEPart` refuses a `depth` that is not a non-negative safe integer with `MSGError` `RANGE` (F5) | repair | U1 | source reading |
 | R16 | Test placement: each test file mirrors its source file, with no duplicate case | repair | U0 | discovery census |
 | R17 | Guide truth: no false sentence in `guides/msg.md`, the README, or a TSDoc block (F4) | repair | U8 | source reading |
+| R18 | Host floor: `engines.node` reads `>=22.18.0`, the floor of the runtime dependency `@orkestrel/contract` 0.0.28 and scaffold's `DEFAULT_ENGINES`; msg, codec 0.0.14, and html 0.0.20 declare `>=22.12.0` | repair | U8 | installed manifests, 2026-12-03 |
 
 ### Design rulings
 
@@ -79,24 +80,37 @@ The row set is fixed at the design reconciliation (2026-12-03, lanes `design-sub
 | U4 | R5, R6, R8, R10, R14 (`.msg`) | `opus`, objective lane | `MSG.ts` apart from the `.eml` branch; `shapers.ts` `extractMessageFromMSG` apart from its `html` line | U5 | 6 |
 | U3 | R5, R6 (`.eml`) | `opus` | `parsers.ts` enclosed branch; `constants.ts` `MIME_ENCLOSED_TYPES`; `shapers.ts` `extractMessage` part walk and `collectMessages`; the `MSG.ts` `.eml` chain line | U2 | 3 |
 | U7 | R9, R10 bar | `verifier` | `tmp/` only | U1 to U6 | 1 |
-| U8 | R17 | `opus`, subjective lane | `guides/msg.md`, `README.md`, TSDoc on changed declarations, `tests/guides.test.ts` | U7 | 2 |
+| U9-0 | H1 | Orchestrator | the `package.json` `dependencies` entry `"@orkestrel/html": "^0.0.21"` and `package-lock.json`, by one install | html 0.0.21 publishes; U3, U4 | 0.25 |
+| U9 | H2, H3, H4, H6, H7 | `opus`, objective lane | `types.ts` `EmailSourceHandler`; `parsers.ts` `parseContentId`; the `helpers.ts` projection region (`messageToHTML`, `scanContentIds`, `rewriteImageSources`); `src/core/compilers.ts` (added) and its barrel line; their describes in `parsers.test.ts`, `helpers.test.ts`, and `compilers.test.ts` (added); `tests/src/core/integration.test.ts` and `tests/fixtures/related.eml` (added); the distribution case; the `guides/msg.md` Surface rows; a linear-cost probe under `tmp/probes/` | U9-0 | 6 |
+| U8 | R17, R18, the § HTML layer prose | `opus`, subjective lane | `guides/msg.md`, `README.md`, TSDoc on changed declarations, `tests/guides.test.ts`, `package.json` `engines` | U7, U9 | 3 |
 
 U2 and U5 run in parallel in separate worktrees after U1 merges, then U3 and U4 after U2 and U5 merge, because U4 reads `resolveCodepage` from U5 and U3 extends U2's `extractMessage`; each writer owns the declarations its row names in a shared file. Every unit proves each defect red on d4b691f and green on its result, runs format, lint, typecheck, and its project's tests on the touched scope, and probes each load-bearing line with `mutate.ts`.
 
 ### HTML layer
 
-The user asked on 2026-12-03 for msg to work with `@orkestrel/html` the way `@orkestrel/markdown` does: html owns the HTML AST, its parser, its sanitize floor, and its renderers, and msg owns the projections that are mail knowledge. A second design round, on `tmp/units/html-design-brief.md`, rules these rows; its units run after U1 to U5 merge.
+The user asked on 2026-12-03 for msg to work with `@orkestrel/html` the way `@orkestrel/markdown` does: html owns the HTML AST, its parser, its sanitize floor, and its renderers, and msg owns the projections that are mail knowledge. That request is the explicit authorization `AGENTS.md` requires for the runtime dependency. The design round ran 2026-12-03 on `tmp/units/html-design-brief.md` (lanes `html-subjective` and `html-objective`); the reconciliation reads `tmp/probes/html-layer.ts` on the html 0.0.20 tarball.
 
 | Row | Capability | Ruling | Unit | Evidence |
 | --- | ---------- | ------ | ---- | -------- |
-| H1 | `@orkestrel/html` `^0.0.20` as a runtime dependency, msg staying at layer L2 | open | | catalog |
-| H2 | A sanitized HTML projection of a message body, composed from html's parser, sanitizer, and serializer, as `renderMarkdownHTML` composes them | open | | `guides/markdown.md` § Sanitization policy |
-| H3 | `cid:` references resolved to the attachment whose `id` matches, through a caller's resolver or a defined default, under html's URL floor | open | | `guides/html.md` § The sanitize floor |
-| H4 | A text projection of a body when the message carries no `text/plain` part, through html's `renderText` | open | | `guides/html.md` § Text is the lossy projection |
-| H5 | A content projection through `distill`, for a reader, a preview, or a language model | open | | `guides/html.md` § The distill pass |
-| H6 | The attachments an HTML body references by `cid:`, told apart from the ones it does not | open | | deferral "An `inline` member" |
-| H7 | A `text/plain`-only message projected to HTML, escaped through html's renderer | open | | |
-| H8 | A markdown projection through `@orkestrel/markdown` `htmlToMarkdown`, in msg or by the consumer's own composition | open | | `guides/markdown.md` § `htmlToMarkdown` projection |
+| H1 | `@orkestrel/html` as a runtime dependency, msg staying at layer L2 | implement, pinned `^0.0.21`: the layer relies on html's rulings for `title`, the implied `head` close, and the tree-pass rewrites | U9-0 | catalog; lockfile |
+| H2 | A sanitized HTML projection of a message body, composed from html's parser, sanitizer, and serializer, as `renderMarkdownHTML` composes them | implement as `renderMessageHTML` | U9 | `guides/markdown.md` § Sanitization policy |
+| H3 | `cid:` references resolved to the attachment whose `id` matches, through a caller's resolver or a defined default, under html's URL floor | implement: the caller's `EmailSourceHandler` is the only source of a URL, written before the floor; the default leaves the image without `src` | U9 | probe: `blob:` kept under widened schemes, refused by default |
+| H4 | A text projection of a body when the message carries no `text/plain` part, through html's `renderText` | implement as `renderMessageText`, sanitizing before `renderText` | U9 | probe: `renderText` keeps `\r\n` in a hand-built `pre` |
+| H5 | A content projection through `distill`, for a reader, a preview, or a language model | exclude: `new HTML(messageToHTML(message)).distill()` adds no mail knowledge, and a wrapper forwards 1:1 | | `AGENTS.md` wrapper law |
+| H6 | The attachments an HTML body references by `cid:`, told apart from the ones it does not | implement as `scanContentIds`, with no `EmailAttachment` member | U9 | deferral "An `inline` member" |
+| H7 | A `text/plain`-only message projected to HTML, escaped through html's renderer | implement inside `messageToHTML`: one `pre` holding one text node | U9 | probe: the hand-built `pre` renders verbatim |
+| H8 | A markdown projection through `@orkestrel/markdown` `htmlToMarkdown`, in msg or by the consumer's own composition | exclude: the consumer composes `htmlToMarkdown(messageToHTML(message))`; a markdown dependency lifts msg to L3 and the user did not name it | | `AGENTS.md` dependency law |
+
+**Rulings on the lanes' tensions.**
+
+- Names: functions take the `Message` noun of `extractMessage`; types keep the `Email` prefix. `messageToHTML`, `scanContentIds` (`scan*` walks a structure and returns its findings), `parseContentId`, `rewriteImageSources`, `renderMessageHTML`, `renderMessageText`, and the type `EmailSourceHandler = (attachment: EmailAttachment) => string | undefined`.
+- Placement: `messageToHTML`, `scanContentIds`, and `rewriteImageSources` in `helpers.ts`, importing html functions and no class; `parseContentId` in `parsers.ts`; the two doors in an added `compilers.ts`, markdown's home for the same door.
+- `messageToHTML(message): HTMLDocument` is inert: `parseDocument(message.html)` when `html` is non-empty, else a `pre` over `message.text`, else an empty document. It judges no URL and drops nothing.
+- `rewriteImageSources(document, sources: ReadonlyMap<string, string>)` runs on `pruneDocument`, never `rewriteDocument` or `map`, because `pruneDocument` fails closed on a throw. It removes every `src` from every element and gives `src` back only to an `img` whose `cid:` id has a URL in `sources`. On parser output the three passes reach the same nodes at every depth the probe read (62 to 65).
+- `renderMessageHTML(message, source?)` takes the handler positionally and no sanitize option, as `renderMarkdownHTML` takes none. Pipeline: `messageToHTML`, `scanContentIds`, one handler call per referenced id over a first-wins `Map` of attachments, `rewriteImageSources`, `sanitize` with `src` added to the attributes and `blob` added to the schemes, `renderHTML`. A handler error propagates unchanged.
+- `blob` joins the door's schemes: an object URL is the browser resolver, and an authored `blob:` value names only an object URL the reader's own origin minted.
+- `scanContentIds(document): ReadonlySet<string>` reads only `img` `src`, normalizes through `sanitizeURL(value, ['cid'])` (the probe reads entity, space, and case variants normalized to one `cid:` form), and percent-decodes through `decodePercentEncoding`. Ids compare exactly.
+- `title` and `head`: msg prunes neither. The probe reads three html defects, carried as html rows: `sanitize` keeps `title` text as body text (`Weekly<p>B</p>`), the parser never closes an unclosed `head`, so a `head` prune empties the body, and the parser keeps the line feed after `<pre>`. If html 0.0.21 does not drop `title` text, U9 adds a `title` drop to `rewriteImageSources`'s pass under a name that says so.
 
 ## Performance bar
 
@@ -132,7 +146,10 @@ Every other finding enters § Deferrals.
 | An `inline` member for `Content-Disposition: inline` and the `.msg` hidden flag | a consumer needs that fact beyond `id` |
 | A link from an attachment to the enclosed message it carries | a consumer needs the message tree rather than the chain |
 | `bcc` on `EmailMessage`, and RFC 3676 `format=flowed` | a consumer asks for it |
-| Converting `\fromtext` RTF to HTML | excluded: it is rendering |
+| Converting `\fromtext` RTF to HTML | excluded: it needs an RTF-to-text interpreter msg does not carry; the text body reaches HTML through the `messageToHTML` `pre` projection |
+| Remote images through `renderMessageHTML` | a consumer needs them through the door rather than by composing `messageToHTML` with `sanitize` |
+| Quoted-reply and signature separation | a consumer needs a reply's own content, with a declared admitted form |
+| `a href="cid:"` linked to an attachment download, CSS `url(cid:)`, and `Content-Location` references | a consumer or a real file needs one |
 | A multipart part without a `boundary` parameter stays one leaf | a real file that carries one |
 | The mbox `From ` line | an mbox consumer |
 | A browser test project for `core` | the package adds one |
@@ -148,7 +165,7 @@ None recorded.
 - 57ae8b1 opens the campaign. The design round ran 2026-12-03 and is reconciled in § Claims.
 - Census baseline on d4b691f: `discovery.js --cases` reads 18 duplicate and 25 orphan rows over `tests/`.
 - Accepted: U0 (50c4d5c), U6 (faf70ef), U1 (0774a6f). U1 reads the synthetic `.eml` parse 1470.66 ms against 71.44 ms, the synthetic `.msg` 43.28 ms against 17.36 ms, and the four fixtures 2.913 ms against 2.444 ms, interleaved against d4b691f (fixtures identical-side spread 5.11%).
-- U2 and U5 run in worktrees based on 0774a6f. The § HTML layer design round runs on `tmp/units/html-design-brief.md`.
+- U2 and U5 run in worktrees based on 0774a6f. The § HTML layer design round ran 2026-12-03 and is reconciled there; U9 waits on U3, U4, and the html 0.0.21 release, and U7 reads the build after U9.
 
 ## Sequence
 
