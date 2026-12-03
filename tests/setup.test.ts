@@ -142,28 +142,47 @@ describe('buildNestedMultipart', () => {
 	})
 })
 
-describe('binary view and attachment helpers', () => {
-	it('constructs a MatchingAttachment with expected shape and exposes read helpers', () => {
+describe('MatchingAttachment', () => {
+	it('constructs with the expected name, mime type, and bytes', () => {
 		const attachment = new MatchingAttachment()
 		expect(attachment.name).toBe('file.txt')
 		expect(attachment.mimeType).toBe('text/plain')
 		expect(Array.from(attachment.bytes)).toEqual([1, 2, 3, 4])
+	})
+})
 
+describe('readPayload', () => {
+	it('returns the payload it was given', () => {
 		const sample = new Uint8Array([9, 8, 7])
 		expect(readPayload(sample)).toBe(sample)
+	})
+})
+
+describe('readByte', () => {
+	it('returns a single byte holding 1', () => {
 		expect(Array.from(readByte())).toEqual([1])
 	})
+})
 
-	it('copies bytes into standalone ArrayBuffers, nonzero-offset views, and reads CFB block size', () => {
+describe('toArrayBuffer', () => {
+	it('copies bytes into a standalone ArrayBuffer', () => {
 		const bytes = new Uint8Array([0xaa, 0xbb, 0xcc])
 		const buf = toArrayBuffer(bytes)
 		expect(buf).toBeInstanceOf(ArrayBuffer)
 		expect(Array.from(new Uint8Array(buf))).toEqual([0xaa, 0xbb, 0xcc])
+	})
+})
 
-		const shifted = withByteOffset(bytes, 5)
+describe('withByteOffset', () => {
+	it('returns a view at a nonzero offset over the same bytes', () => {
+		const shifted = withByteOffset(new Uint8Array([0xaa, 0xbb, 0xcc]), 5)
 		expect(shifted.byteOffset).toBe(5)
 		expect(Array.from(shifted)).toEqual([0xaa, 0xbb, 0xcc])
+	})
+})
 
+describe('bigBlockSizeOf', () => {
+	it('reads the CFB block size from the header shift byte', () => {
 		const standardHeader = new Uint8Array(64)
 		standardHeader[30] = 9
 		expect(bigBlockSizeOf(standardHeader)).toBe(512)

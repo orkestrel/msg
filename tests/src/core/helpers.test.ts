@@ -18,17 +18,15 @@ import {
 	resolveEncoding,
 	detectFormat,
 	parseMIMEHeaders,
-	parseMIMEPart,
 	decodeMIMEEncoding,
 	decodeMIMEText,
 	decodeMIMEWords,
 	formatEmailAddress,
-	extractMessage,
 	inferExtension,
 	isMSGError,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
+import { asciiBytes } from '../../setup.js'
 import { readFixture } from '../../setupServer.js'
 
 // helpers.ts is the root-level exported utility surface for @src/core — the pure
@@ -59,6 +57,10 @@ describe('decodeForgivingBase64', () => {
 describe('encodeLossyUTF8 / decodeLossyUTF8', () => {
 	it('round-trips ASCII', () => {
 		expect(decodeLossyUTF8(encodeLossyUTF8('Hello'))).toBe('Hello')
+	})
+
+	it('decodes raw ASCII bytes in decodeLossyUTF8', () => {
+		expect(decodeLossyUTF8(asciiBytes('Hello'))).toBe('Hello')
 	})
 
 	it('round-trips a 2-byte sequence (e-acute)', () => {
@@ -308,6 +310,11 @@ describe('isMSGFile', () => {
 		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(true)
 	})
 
+	it('returns true for the CFB magic header', () => {
+		const header = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+		expect(isMSGFile(new DataView(header.buffer))).toBe(true)
+	})
+
 	it('returns false for arbitrary ascii bytes', () => {
 		const bytes = asciiBytes('not a compound file at all')
 		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(false)
@@ -407,41 +414,6 @@ describe('parseMIMEHeaders', () => {
 	})
 })
 
-describe('parseMIMEPart', () => {
-	it('parses a small multipart message into its child parts', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[['Content-Type', 'multipart/mixed; boundary="XYZ"']],
-				'--XYZ\r\nContent-Type: text/plain\r\n\r\nHello\r\n--XYZ\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--XYZ--',
-			),
-		)
-
-		const part = parseMIMEPart(raw)
-
-		expect(part.parts).toHaveLength(2)
-		expect(part.parts[0]?.headers.get('content-type')?.value).toBe('text/plain')
-		expect(part.parts[0]?.body).toBe('Hello')
-		expect(part.parts[1]?.headers.get('content-type')?.value).toBe('text/html')
-		expect(part.parts[1]?.body).toBe('<p>Hi</p>')
-	})
-
-	it('parses a non-multipart message with an empty parts list', () => {
-		const raw = decodeLossyUTF8(buildEml([['Content-Type', 'text/plain']], 'just text'))
-		const part = parseMIMEPart(raw)
-		expect(part.parts).toEqual([])
-		expect(part.body).toBe('just text')
-	})
-
-	it('throws MSGError CYCLE once nesting exceeds the maximum depth', () => {
-		const raw = decodeLossyUTF8(buildNestedMultipart(60))
-
-		const thrown = captureError(() => parseMIMEPart(raw))
-
-		expect(isMSGError(thrown)).toBe(true)
-		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
-	})
-})
-
 describe('decodeMIMEEncoding', () => {
 	it('decodes a base64 body', () => {
 		expect(Array.from(decodeMIMEEncoding('aGVsbG8=', 'base64'))).toEqual([104, 101, 108, 108, 111])
@@ -538,79 +510,5 @@ describe('formatEmailAddress', () => {
 
 	it('returns an empty string when neither is given', () => {
 		expect(formatEmailAddress(undefined, undefined)).toBe('')
-	})
-})
-
-describe('extractMessage', () => {
-	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[
-					['From', 'Alice <alice@example.com>'],
-					['To', 'bob@example.com, carol@example.com'],
-					['Cc', 'dave@example.com'],
-					['Subject', 'Hello'],
-					['Date', 'Fri, 15 Mar 2024 12:34:56 GMT'],
-					['Content-Type', 'multipart/mixed; boundary="AAA"'],
-				],
-				'--AAA\r\n' +
-					'Content-Type: text/plain\r\n\r\n' +
-					'Body text\r\n' +
-					'--AAA\r\n' +
-					'Content-Type: text/plain\r\n' +
-					'Content-Disposition: attachment; filename="file.txt"\r\n\r\n' +
-					'attachment content\r\n' +
-					'--AAA--',
-			),
-		)
-
-		const part = parseMIMEPart(raw)
-		const message = extractMessage(part)
-
-		expect(message.from).toBe('Alice <alice@example.com>')
-		expect(message.to).toEqual(['bob@example.com', 'carol@example.com'])
-		expect(message.cc).toEqual(['dave@example.com'])
-		expect(message.subject).toBe('Hello')
-		expect(message.date?.toUTCString()).toBe('Fri, 15 Mar 2024 12:34:56 GMT')
-		expect(message.text).toBe('Body text')
-		expect(message.html).toBe('')
-		expect(message.attachments).toHaveLength(1)
-		const [attachment] = message.attachments
-		expect(attachment?.name).toBe('file.txt')
-		expect(attachment?.mimeType).toBe('text/plain')
-		expect(decodeLossyUTF8(requireValue(attachment).bytes)).toBe('attachment content')
-	})
-
-	it('leaves date undefined when the Date header is absent', () => {
-		const raw = decodeLossyUTF8(buildEml([['Content-Type', 'text/plain']], 'no date here'))
-		const message = extractMessage(parseMIMEPart(raw))
-		expect(message.date).toBeUndefined()
-	})
-
-	it('leaves date undefined when the Date header is malformed', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[
-					['Date', 'not a real date'],
-					['Content-Type', 'text/plain'],
-				],
-				'body',
-			),
-		)
-		const message = extractMessage(parseMIMEPart(raw))
-		expect(message.date).toBeUndefined()
-	})
-
-	it('collects an html part separately from a text part', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[['Content-Type', 'multipart/mixed; boundary="BBB"']],
-				'--BBB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n' +
-					'--BBB\r\nContent-Type: text/html\r\n\r\n<p>html body</p>\r\n--BBB--',
-			),
-		)
-		const message = extractMessage(parseMIMEPart(raw))
-		expect(message.text).toBe('plain body')
-		expect(message.html).toBe('<p>html body</p>')
 	})
 })

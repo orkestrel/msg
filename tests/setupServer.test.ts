@@ -70,22 +70,51 @@ describe('readFixture', () => {
 	})
 })
 
-describe('msg matrix server helpers', () => {
-	it('exposes matrix directory paths and frozen msg catalogs', () => {
+describe('MATRIX_DIRECTORY', () => {
+	it('names the matrices directory', () => {
 		expect(MATRIX_DIRECTORY).toContain('matrices')
+	})
+})
+
+describe('MSG_AREAS', () => {
+	it('exposes the msg area catalog', () => {
 		expect(MSG_AREAS.length).toBe(7)
+	})
+})
+
+describe('MSG_INPUT_FORMS', () => {
+	it('exposes the raw and descriptor input forms', () => {
 		expect(MSG_INPUT_FORMS).toEqual(['raw', 'descriptor'])
+	})
+})
+
+describe('MSG_BOUNDARIES', () => {
+	it('exposes the constructor, result, and helper boundaries', () => {
 		expect(MSG_BOUNDARIES).toEqual(['constructor', 'result', 'helper'])
+	})
+})
+
+describe('MSG_CONDITIONS', () => {
+	it('exposes the msg condition catalog', () => {
 		expect(MSG_CONDITIONS.length).toBe(32)
+	})
+})
+
+describe('MSG_SPOKEN_RULES', () => {
+	it('exposes the spoken rule catalog', () => {
 		expect(MSG_SPOKEN_RULES.length).toBe(2)
 	})
+})
 
+describe('buildMsgSubject', () => {
 	it('builds default msg matrix subjects with expected fields', () => {
 		const defaultSubject = buildMsgSubject({ area: 'header', condition: 'hugeBatCount' })
 		expect(defaultSubject.area).toBe('header')
 		expect(defaultSubject.inputForm).toBe('na')
 	})
+})
 
+describe('collectMsgCases', () => {
 	it('collects real msg parser, burner, and MIME observation cases', () => {
 		const cases = collectMsgCases()
 		expect(cases.length).toBe(32)

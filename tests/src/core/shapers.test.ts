@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import type { MSGBurnerEntry } from '@src/core'
+import type { EmailMessage, MSGBurnerEntry, MSGFieldData } from '@src/core'
 import {
 	burnCFB,
+	decodeLossyUTF8,
+	extractMessage,
+	extractMessageFromMSG,
 	isMSGError,
 	isMSGFile,
 	MSG,
@@ -14,9 +17,10 @@ import {
 	MSG_END_OF_CHAIN,
 	MSG_MINI_STREAM_CUTOFF,
 	MSG_SECTOR_SIZE,
+	parseMIMEPart,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { readPayload, readByte } from '../../setup.js'
+import { buildEml, readPayload, readByte } from '../../setup.js'
 
 // burnCFB reconstitutes a CFB (Compound Binary File) from a flat list of
 // MSGBurnerEntry descriptors — root storage at index 0, its children
@@ -322,5 +326,142 @@ describe('burnCFB — DIFAT allocation boundary', () => {
 
 		expect(view.getInt32(0x2c, true)).toBe(236)
 		expect(view.getInt32(finalLink, true)).toBe(MSG_END_OF_CHAIN)
+	})
+})
+
+describe('extractMessage', () => {
+	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
+		const raw = decodeLossyUTF8(
+			buildEml(
+				[
+					['From', 'Alice <alice@example.com>'],
+					['To', 'bob@example.com, carol@example.com'],
+					['Cc', 'dave@example.com'],
+					['Subject', 'Hello'],
+					['Date', 'Fri, 15 Mar 2024 12:34:56 GMT'],
+					['Content-Type', 'multipart/mixed; boundary="AAA"'],
+				],
+				'--AAA\r\n' +
+					'Content-Type: text/plain\r\n\r\n' +
+					'Body text\r\n' +
+					'--AAA\r\n' +
+					'Content-Type: text/plain\r\n' +
+					'Content-Disposition: attachment; filename="file.txt"\r\n\r\n' +
+					'attachment content\r\n' +
+					'--AAA--',
+			),
+		)
+
+		const part = parseMIMEPart(raw)
+		const message = extractMessage(part)
+
+		expect(message.from).toBe('Alice <alice@example.com>')
+		expect(message.to).toEqual(['bob@example.com', 'carol@example.com'])
+		expect(message.cc).toEqual(['dave@example.com'])
+		expect(message.subject).toBe('Hello')
+		expect(message.date?.toUTCString()).toBe('Fri, 15 Mar 2024 12:34:56 GMT')
+		expect(message.text).toBe('Body text')
+		expect(message.html).toBe('')
+		expect(message.attachments).toHaveLength(1)
+		const [attachment] = message.attachments
+		expect(attachment?.name).toBe('file.txt')
+		expect(attachment?.mimeType).toBe('text/plain')
+		expect(decodeLossyUTF8(requireValue(attachment).bytes)).toBe('attachment content')
+	})
+
+	it('extracts from/to/cc/subject/text from a MIME tree', () => {
+		const raw = decodeLossyUTF8(
+			buildEml(
+				[
+					['From', 'Alice <alice@example.com>'],
+					['To', 'bob@example.com'],
+					['Subject', 'Hello'],
+				],
+				'Body text',
+			),
+		)
+		const part = parseMIMEPart(raw)
+		const message = extractMessage(part)
+
+		expect(message.from).toBe('Alice <alice@example.com>')
+		expect(message.to).toEqual(['bob@example.com'])
+		expect(message.subject).toBe('Hello')
+		expect(message.text).toBe('Body text')
+	})
+
+	it('leaves date undefined when the Date header is absent', () => {
+		const raw = decodeLossyUTF8(buildEml([['Content-Type', 'text/plain']], 'no date here'))
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.date).toBeUndefined()
+	})
+
+	it('leaves date undefined when the Date header is malformed', () => {
+		const raw = decodeLossyUTF8(
+			buildEml(
+				[
+					['Date', 'not a real date'],
+					['Content-Type', 'text/plain'],
+				],
+				'body',
+			),
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.date).toBeUndefined()
+	})
+
+	it('collects an html part separately from a text part', () => {
+		const raw = decodeLossyUTF8(
+			buildEml(
+				[['Content-Type', 'multipart/mixed; boundary="BBB"']],
+				'--BBB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n' +
+					'--BBB\r\nContent-Type: text/html\r\n\r\n<p>html body</p>\r\n--BBB--',
+			),
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.text).toBe('plain body')
+		expect(message.html).toBe('<p>html body</p>')
+	})
+})
+
+describe('extractMessageFromMSG', () => {
+	it('extracts a structured EmailMessage from a MSGReaderInterface-shaped reader', () => {
+		const fields: MSGFieldData = {
+			category: 'msg',
+			subject: 'Hi there',
+			senderName: 'Alice',
+			senderEmail: 'alice@example.com',
+			body: 'plain body',
+			recipients: [{ category: 'recipient', name: 'Bob', email: 'bob@example.com', role: 'to' }],
+			attachments: [],
+		}
+		const message: EmailMessage = extractMessageFromMSG({
+			parse: () => fields,
+			attachment: () => {
+				throw new Error('no attachments')
+			},
+		})
+
+		expect(message.subject).toBe('Hi there')
+		expect(message.from).toBe('Alice <alice@example.com>')
+		expect(message.to).toEqual(['Bob <bob@example.com>'])
+		expect(message.text).toBe('plain body')
+	})
+
+	it('skips an attachment whose extraction throws, without failing the message', () => {
+		const fields: MSGFieldData = {
+			category: 'msg',
+			subject: 'With attachment',
+			attachments: [
+				{ category: 'attachment', fileName: 'broken.bin', mimeType: 'application/octet-stream' },
+			],
+		}
+		const message: EmailMessage = extractMessageFromMSG({
+			parse: () => fields,
+			attachment: () => {
+				throw new Error('corrupt stream')
+			},
+		})
+
+		expect(message.attachments).toEqual([])
 	})
 })
