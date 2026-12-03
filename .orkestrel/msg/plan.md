@@ -144,6 +144,7 @@ Every other finding enters § Deferrals.
 - Each seam takes one repair round and one fix round. Reopen trigger: a fix round that closes its findings without adding a mechanism. Otherwise the seam ends in one design question.
 - The design round runs once, on one brief. Reopen trigger: the user's ruling.
 - Cost work stops at the performance bar. Reopen trigger: a consumer reading over the bar.
+- The untrusted-input class (a public call throws anything but `MSGError`, or reads a 4N step over 4 × (1 + its identical-side spread)) stops when the census gate is tracked and passes, msg pins the html release that parses without a span store, and the volume readings rule every keyed collection, decode, and join the static rows list. Each cause closes at the site that builds its product; no checked reader, conversion boundary, or work budget is added. One sort of a storage's children by name is admitted. A fixed host limit an input's volume reaches is a member; a host's allocation failure under memory pressure is not, and `createMSG` states that it propagates. Reopen trigger: a member on a released build, found by the gate, a review, or a consumer. A member the gate's generators can produce reopens the mechanism question, with the conversion boundary and the work budget as arms. A member on an input kind the generators cannot produce adds that kind and is repaired at its cause as an admitted row.
 
 ## Deferrals
 
@@ -169,6 +170,8 @@ Every other finding enters § Deferrals.
 | An inherited codepage appended to an embedded message's property stream goes unread when that stream ends in a partial 16-byte entry or holds a zero tag (`tmp/units/review24-readings.md` § Readings for the second consultation, reading 3); writing the entry at offset 32 ahead of the copied entries is excluded | a real file that carries one |
 | An `.eml` `MSG` instance keeps a view over the caller's input that it never reads again | a consumer that holds `.eml` instances and reads the retained input |
 | A part with no header fields inside `multipart/digest` reads as text/plain, where RFC 2046 § 5.1.5 gives `message/rfc822` | a real digest file |
+| A bound on the parts of one message; the memory a parsed part retains is linear in the part count, as `guides/msg.md` states | a consumer reports a process ended by an `.eml` under its own input cap, or a real mail near that part count |
+| A declared bound inside `decodeMIMEWords`, `extractMIMEHeader`, `extractMIMEHeaders`, and `scanSeparators`; the header-block bound in `parseMIMEPart` covers every string a parsed header block supplies them | a consumer passes one a string no parsed header block supplied |
 
 ## Open decisions
 
