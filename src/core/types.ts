@@ -54,8 +54,9 @@ export interface MSGDirectoryEntry {
 
 /**
  * Represents an internal accumulator for MSG field extraction whose members are all readonly.
- * The extraction path writes each resolved field through `Object.assign`, then narrows the
- * accumulator to {@link MSGFieldData} at the public boundary.
+ * The extraction path builds one accumulator for each storage from that storage's decoded
+ * properties, then narrows it member by member to {@link MSGFieldData} at the public boundary,
+ * which drops every property `MSGFieldData` does not declare, such as `attachMethod`.
  */
 export interface MSGFieldAccumulator {
 	readonly category: 'msg' | 'attachment' | 'recipient'
@@ -74,8 +75,10 @@ export interface MSGFieldAccumulator {
  *
  * @remarks
  * Projects fields from Microsoft `[MS-OXMSG]` §2.2.3.1.2 (`Entry Stream`):
- * - `named` — `true` when the entry uses a string name (`Name/id` bit set); `false` for a numerical long ID
- * - `name` — resolved string property name when `named` is `true`
+ * - `named` — `true` when the entry uses a string name (`Name/id` bit set); `false` for a numerical
+ *   long ID. The reader records numerical entries alone, so every recorded entry reads `false`
+ * - `name` — a string property name; the reader records no string-named entry, so no recorded
+ *   entry carries one
  * - `set` — property set GUID from the GUID stream (`GuidIndex`)
  * - `lid` — numerical property long ID (`NameIdentifier`)
  */
@@ -122,7 +125,8 @@ export interface MSGBurnerLiteEntry {
 
 /**
  * Holds the field data parsed out of one MSG entity — the root message, an attachment, or a
- * recipient — across its email, recipient, attachment, contact, and appointment fields.
+ * recipient — across its email, recipient, attachment, contact, and appointment fields. An
+ * attachment's `PidTagAttachMethod` sets `embedded` and has no member of its own.
  *
  * @remarks
  * Property members such as `senderName` (`PidTagSenderName`), `senderAddressType`
@@ -141,11 +145,14 @@ export interface MSGBurnerLiteEntry {
  * - `compressedRTF` — compressed RTF body (`[MS-OXPROPS]` `PidTagRtfCompressed`)
  * - `attachments` — child attachment field entries
  * - `recipients` — child recipient field entries
- * - `embedded` — `true` if the attachment is an embedded `.msg` (`[MS-OXMSG]` `0x3701000d`)
+ * - `embedded` — `true` when the attachment embeds a message: it holds the `[MS-OXMSG]`
+ *   `0x3701000D` storage and its `PidTagAttachMethod` reads `afEmbeddedMessage` (5)
  * - `nested` — parsed fields of the embedded `.msg`
- * - `entry` — internal `[MS-CFB]` directory entry index (for attachment binary access)
+ * - `entry` — internal `[MS-CFB]` directory entry index of the attachment's data stream (for
+ *   attachment binary access)
  * - `length` — attachment binary length
- * - `folder` — internal `[MS-CFB]` directory storage index (for embedded `.msg`)
+ * - `folder` — internal `[MS-CFB]` directory index of the attachment's `0x3701000D` storage,
+ *   present whether or not the storage embeds a message
  * - `role` — recipient role projected from `[MS-OXPROPS]` `PidTagRecipientType`: `'to'`, `'cc'`, or `'bcc'`
  */
 export interface MSGFieldData {
@@ -435,10 +442,14 @@ export type MSGInput = Uint8Array | ArrayBuffer | EmailInput
  * Configures the creation of an {@link MSGInterface}.
  *
  * @remarks
- * - `encoding` — the WHATWG Encoding Standard label a non-Unicode (`PT_STRING8`) MSG property
- *   string decodes in, such as `'windows-1251'`. Default: `'windows-1252'`. A label the host's
- *   `TextDecoder` refuses throws {@link MSGError} `UNSUPPORTED` at construction. A MIME part body
- *   decodes in the charset its own `content-type` header names, which this option does not reach.
+ * - `encoding` — the WHATWG Encoding Standard label every non-Unicode (`PT_STRING8`) MSG property
+ *   string decodes in, such as `'windows-1251'`. Default: each storage's own label, the one
+ *   `resolveCodepage` gives for its `PidTagMessageCodepage`, else the label of the storage that
+ *   holds it, else `'windows-1252'` at the root. A label the host's `TextDecoder` refuses throws
+ *   {@link MSGError} `UNSUPPORTED` at construction. The option reaches neither a binary
+ *   `PidTagHtml` body, which decodes in the label `resolveCodepage` gives for
+ *   `PidTagInternetCodepage`, nor a MIME part body, which decodes in the charset its own
+ *   `content-type` header names.
  */
 export interface MSGOptions {
 	readonly encoding?: string
@@ -465,8 +476,12 @@ export interface MSGInterface {
 	 * read an `.eml` file's attachments from `chain.messages[0].attachments` instead.
 	 *
 	 * @remarks
-	 * An embedded `.msg` attachment reconstitutes its stored directory subtree; an ordinary
-	 * attachment reads its `entry` stream directly.
+	 * The index addresses the root message's attachments. An attachment that embeds a message
+	 * (`embedded`) burns its `0x3701000D` storage as a standalone `.msg`, named by the first
+	 * non-empty of `fileName`, `fileNameShort`, the embedded subject with `.msg` appended, the
+	 * display name with `.msg` appended, and `FALLBACK_ATTACHMENT_NAME`. An attachment that holds
+	 * that storage without embedding a message burns the storage as its own compound file. Every
+	 * other attachment reads its `entry` stream, or zero bytes when it has none.
 	 *
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content

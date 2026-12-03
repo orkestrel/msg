@@ -94,6 +94,8 @@ await new GuideCommand({
 		truncateAtNull,
 		unquoteText,
 	} = await import('@src/core')
+	const { HTML, SAFE_ATTRIBUTES, renderHTML, renderText } = await import('@orkestrel/html')
+	const { htmlToMarkdown, renderMarkdown } = await import('@orkestrel/markdown')
 	const { describe, expect, it } = await import('vitest')
 	const { readFixture } = await import('./setupServer.js')
 	const own = requireValue(
@@ -394,6 +396,59 @@ await new GuideCommand({
 			expect(renderMessageHTML(message)).toBe('<p>Hi</p><img alt="Logo"><img>')
 			expect(renderMessageText({ ...message, html: '', text: 'Line one\r\nLine two' })).toBe(
 				'Line one\r\nLine two',
+			)
+		})
+
+		it('renders the Sanitization policy fences to the values their comments claim', () => {
+			const message: EmailMessage = {
+				from: 'Ada <ada@example.test>',
+				to: [],
+				cc: [],
+				subject: 'Chart',
+				date: undefined,
+				text: '',
+				html: '<p onclick="track()">Q3</p><img src="cid:chart" alt="Chart"><img src="https://tracker.example.test/p.gif" alt="Pixel"><a href="blob:https://mail.example.test/7">Saved copy</a><script>track()</script>',
+				attachments: [
+					{ name: 'chart.png', mimeType: 'image/png', bytes: new Uint8Array(0), id: 'chart' },
+				],
+			}
+
+			expect(renderMessageHTML(message, () => 'data:image/png;base64,AAAA')).toBe(
+				'<p>Q3</p><img alt="Chart"><img alt="Pixel"><a href="blob:https://mail.example.test/7">Saved copy</a>',
+			)
+			expect(renderMessageHTML(message, (attachment) => `/attachments/${attachment.name}`)).toBe(
+				'<p>Q3</p><img src="/attachments/chart.png" alt="Chart"><img alt="Pixel"><a href="blob:https://mail.example.test/7">Saved copy</a>',
+			)
+			expect(renderMessageText(message)).toBe('Q3\nSaved copy')
+			expect(
+				renderHTML(
+					new HTML(messageToHTML(message)).sanitize({ attributes: [...SAFE_ATTRIBUTES, 'src'] })
+						.document,
+				),
+			).toBe(
+				'<p>Q3</p><img alt="Chart"><img src="https://tracker.example.test/p.gif" alt="Pixel"><a>Saved copy</a>',
+			)
+		})
+
+		it('projects the composition fences to the values their comments claim', () => {
+			const newsletter: EmailMessage = {
+				from: 'Team <team@example.test>',
+				to: [],
+				cc: [],
+				subject: 'Minutes',
+				date: undefined,
+				text: '',
+				html: '<nav><a href="/archive">Archive</a></nav><main><h1>Minutes</h1><p>Ship on <b>Friday</b>.</p><img src="cid:logo" alt="Logo"></main><footer>Unsubscribe</footer>',
+				attachments: [],
+			}
+
+			const content = new HTML(messageToHTML(newsletter)).distill()
+			expect(renderHTML(content.document)).toBe(
+				'<h1>Minutes</h1><p>Ship on <b>Friday</b>.</p><img alt="Logo">',
+			)
+			expect(renderText(content.document)).toBe('Minutes\nShip on Friday.')
+			expect(renderMarkdown(htmlToMarkdown(messageToHTML(newsletter)))).toBe(
+				'[Archive](/archive)\n\n# Minutes\n\nShip on **Friday**.\n\n![Logo]()\n\nUnsubscribe',
 			)
 		})
 

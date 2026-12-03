@@ -412,7 +412,10 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
  * reads and `id` when `contentId` (`PidTagAttachContentId`) holds one, without its angle brackets
  * and surrounding whitespace. Each attachment is read independently: a throw from the source's
  * `attachment` call is caught and that attachment alone is skipped, so the rest of the message
- * still parses.
+ * still parses. `html` reads the string `PidTagHtml` (`bodyHTML`) when present, then the binary
+ * `PidTagHtml` decoded in the label {@link resolveCodepage} gives for `internetCodepage`, then the
+ * HTML {@link extractRTFHTML} recovers from the decompressed `PidTagRtfCompressed`, and `''` when
+ * none of them yields one.
  *
  * @param reader - A parsed MSG source exposing field data and attachment access
  * @returns Structured EmailMessage

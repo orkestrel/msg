@@ -17,9 +17,9 @@ npm install @orkestrel/msg
 
 ## Requirements
 
-- Node.js >= 22
+- Node.js >= 22.18.0
 - ESM + CJS (dual-format build)
-- Runtime dependencies: `@orkestrel/codec` and `@orkestrel/contract`
+- Runtime dependencies: `@orkestrel/codec`, `@orkestrel/contract`, and `@orkestrel/html`
 
 ## Usage
 
@@ -44,7 +44,7 @@ if (isSuccess(result)) {
 
 	console.log(msg.fields) // MSGFieldData | undefined (undefined for 'eml')
 	const rebuilt = msg.burn() // round-trip back into a CFB byte stream
-	const embedded = msg.attachment(0) // extract an embedded .msg attachment
+	const first = msg.attachment(0) // the first attachment's name and bytes; a burned .msg when it embeds one
 } else {
 	console.error(result.error.code, result.error.message) // 'UNSUPPORTED' | 'MALFORMED' | ...
 }
@@ -55,16 +55,18 @@ every parse failure surfaces as a `Failure<MSGError>` rather than a throw
 (an unexpected non-`MSGError` error still propagates). Format is inferred
 from the `name` / `mime` hints when supplied. When they are absent, raw
 `Uint8Array`/`ArrayBuffer` input is always parsed as `.msg`; an `EmailInput`
-with no hints is sniffed for the CFB magic header and parsed as `.msg` on a
-match, `.eml` otherwise. The underlying `MSG` class (`new MSG(...)`) parses
-eagerly and throws `MSGError` on malformed or unsupported input — use
-`createMSG` for the non-throwing `Result` form.
+whose hints name no format is sniffed for the CFB magic header, parsed as
+`.msg` on a match, and refused with `UNSUPPORTED` otherwise. The underlying
+`MSG` class (`new MSG(...)`) parses eagerly and throws `MSGError` on malformed
+or unsupported input — use `createMSG` for the non-throwing `Result` form.
 
 ## Guide
 
 For the full surface — the `MSG` class, its supporting types (`EmailChain`,
-`EmailMessage`, `EmailAttachment`, `MSGDirectoryEntry`, and friends), and the
-CFB/MIME formats it implements — see [`guides/msg.md`](guides/msg.md).
+`EmailMessage`, `EmailAttachment`, `MSGDirectoryEntry`, and friends), the
+CFB/MIME formats it implements, and the `renderMessageHTML` and
+`renderMessageText` doors that render a body through the `@orkestrel/html`
+sanitize floor — see [`guides/msg.md`](guides/msg.md).
 
 ## Package
 

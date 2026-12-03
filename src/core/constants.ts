@@ -283,7 +283,8 @@ export const MSG_FIELD_TYPES: Readonly<Record<string, MSGFieldType>> = Object.fr
 export const MSG_FIELD_CLASS_ATTACHMENT_DATA = '3701'
 
 /**
- * Names the MAPI type tag identifying an embedded `.msg` attachment storage (`'000d'`).
+ * Names the MAPI type tag of an attachment's object storage, which holds an embedded `.msg` when
+ * the attachment's `PidTagAttachMethod` reads `afEmbeddedMessage` (`'000d'`).
  */
 export const MSG_FIELD_DIR_TYPE_INNER_MSG = '000d'
 
@@ -379,9 +380,9 @@ export const UTF16LE_DECODER = new TextDecoder('utf-16le', { ignoreBOM: true })
  * it under, such as `1251` to `'windows-1251'`.
  *
  * @remarks
- * Covers the codepages a `PidTagInternetCodepage` value or an RTF `\ansicpg` or `\fcharset` names:
- * the Windows ANSI codepages, the East Asian codepages, UTF-8, UTF-16, the KOI8 codepages, and the
- * defined ISO-8859 parts. ISO-2022-KR (`50225`) maps to the label the Encoding Standard reserves
+ * Covers the codepages a `PidTagMessageCodepage` or `PidTagInternetCodepage` value or an RTF
+ * `\ansicpg` or `\fcharset` names: the Windows ANSI codepages, the East Asian codepages, UTF-8,
+ * UTF-16, the KOI8 codepages, and the defined ISO-8859 parts. ISO-2022-KR (`50225`) maps to the label the Encoding Standard reserves
  * for it, which no host decodes, so `resolveCodepage` answers `windows-1252` for it.
  */
 export const MSG_CODEPAGES: Readonly<Record<number, string>> = Object.freeze({
@@ -543,15 +544,18 @@ export const MSG_MIME_TYPES: readonly string[] = Object.freeze(['application/vnd
  * one (`'windows-1252'`).
  *
  * @remarks
- * `inferCharset` answers it for a MIME header block or body with no charset or a refused one,
- * and a `PT_STRING8` MSG property decodes in it when `MSGOptions.encoding` is absent. The
- * WHATWG Encoding Standard maps `iso-8859-1`, `latin1`, and `us-ascii` to this label.
+ * `inferCharset` answers it for a MIME header block or body with no charset or a refused one.
+ * `resolveCodepage` answers it for an absent, unmapped, or unsupported codepage, and a
+ * `PT_STRING8` MSG property decodes in it when neither `MSGOptions.encoding` nor the
+ * `PidTagMessageCodepage` of its storage or of a storage that holds it names a label. The WHATWG
+ * Encoding Standard maps `iso-8859-1`, `latin1`, and `us-ascii` to this label.
  */
 export const FALLBACK_CHARSET = 'windows-1252'
 
 /**
- * Names the file name `extractMessage` falls back to for an attachment part with no `filename`
- * or `name` parameter and no subject of an enclosed message (`'attachment'`).
+ * Names the file name an attachment falls back to when its source names none: an `.eml` part with
+ * no `filename` or `name` parameter and no subject of an enclosed message, and an embedded `.msg`
+ * with no file name, subject, or display name (`'attachment'`).
  */
 export const FALLBACK_ATTACHMENT_NAME = 'attachment'
 
@@ -607,7 +611,8 @@ export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([
 ])
 
 /**
- * Caps the multipart nesting depth `parseMIMEPart` accepts (50).
+ * Caps the nesting depth `parseMIMEPart` accepts, counting each multipart level and each enclosed
+ * message level (50).
  *
  * @remarks
  * Guards against a pathological or malformed MIME tree driving unbounded recursion.
