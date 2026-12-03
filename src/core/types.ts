@@ -6,8 +6,8 @@
  * @remarks
  * - `UNSUPPORTED` — the input is not a recognized MSG/EML format
  * - `MALFORMED` — the input claims a recognized format but is structurally invalid
- * - `CYCLE` — a directory structure references itself, or a directory or MIME structure nests past its depth bound
- * - `RANGE` — a computed offset, length, index, or burn volume falls outside the valid bounds, or the input's buffer is detached
+ * - `CYCLE` — a sector chain revisits a sector, the directory tree reaches an entry twice, or a directory or MIME structure nests past its depth bound
+ * - `RANGE` — a computed offset, length, index, or burn volume falls outside the valid bounds, or the input's buffer is detached or resized below the input's span
  * - `BURN` — the CFB binary writer could not reconstitute the entry list
  */
 export type MSGErrorCode = 'UNSUPPORTED' | 'MALFORMED' | 'CYCLE' | 'RANGE' | 'BURN'
@@ -38,7 +38,7 @@ export type MSGRecipientRole = 'to' | 'cc' | 'bcc'
  * - `next` — mirrors `[MS-CFB]` `Right Sibling ID` (`0x48`)
  * - `child` — mirrors `[MS-CFB]` `Child ID` (`0x4c`)
  * - `start` — mirrors `[MS-CFB]` `Starting Sector Location` (`0x74`)
- * - `size` — mirrors `[MS-CFB]` `Stream Size` (`0x78`)
+ * - `size` — the low 32 bits of `[MS-CFB]` `Stream Size` (`0x78`), read unsigned; the high 32 bits are ignored, as `[MS-CFB]` §2.6.1 recommends for a version 3 file
  * - `children` — resolved child directory entry indices
  */
 export interface MSGDirectoryEntry {
@@ -517,7 +517,7 @@ export interface MSGInterface {
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
 	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or no longer holds the bytes the instance was built over
+	 * detached or resized below the span the instance was built over
 	 */
 	attachment(index: number): MSGAttachment
 
@@ -528,7 +528,7 @@ export interface MSGInterface {
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure — `.eml` input, or a
 	 * missing root entry — cannot be reconstituted, and with code `RANGE` when the input's buffer
-	 * is detached or no longer holds the bytes the instance was built over
+	 * is detached or resized below the span the instance was built over
 	 */
 	burn(): Uint8Array
 }

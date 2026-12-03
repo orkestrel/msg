@@ -22,6 +22,7 @@ import {
 	MSG_HEADER_XBAT_COUNT_OFFSET,
 	MSG_HEADER_XBAT_START_OFFSET,
 	MSG_MINI_STREAM_CUTOFF,
+	MSG_PROP_CHILD_PROPERTY_OFFSET,
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_NEXT_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
@@ -98,6 +99,7 @@ export const MSG_CONDITIONS: readonly string[] = Object.freeze([
 	'difatLargeStream',
 	'clampedEntryName',
 	'directoryChildSelfCycle',
+	'directoryEntryShared',
 	'mimeNestingOverCap',
 	'miniStreamUnderCutoff',
 	'regularFatAtCutoff',
@@ -419,6 +421,37 @@ export function collectMsgCases(): readonly MatrixCase[] {
 			behavior: isMSGError(dirCycleErr) && dirCycleErr.code === 'CYCLE' ? 'cycleRefused' : 'other',
 			format: 'msg',
 			errorCode: isMSGError(dirCycleErr) ? dirCycleErr.code : 'clear',
+		},
+	})
+
+	// `Mirror` takes the child pointer of `Archive`, so the walk reaches one stream from both storages
+	const sharedBytes = buildCompoundFile([
+		{ name: 'Archive', children: [{ name: 'Ledger', bytes: new Uint8Array(0) }] },
+		{ name: 'Mirror', children: [] },
+	])
+	const sharedHeader = new DataView(
+		sharedBytes.buffer,
+		sharedBytes.byteOffset,
+		sharedBytes.byteLength,
+	)
+	const archiveEntry = Buffer.from(sharedBytes).indexOf(Buffer.from('Archive\0', 'utf16le'))
+	const mirrorEntry = Buffer.from(sharedBytes).indexOf(Buffer.from('Mirror\0', 'utf16le'))
+	const sharedTreeBytes = patchBytes(
+		sharedBytes,
+		writeInt32Edits(
+			mirrorEntry + MSG_PROP_CHILD_PROPERTY_OFFSET,
+			sharedHeader.getInt32(archiveEntry + MSG_PROP_CHILD_PROPERTY_OFFSET, true),
+		),
+	)
+	const sharedTreeErr = captureError(() => new MSG(toArrayBuffer(sharedTreeBytes)))
+	cases.push({
+		label: 'directory/directoryEntryShared',
+		subject: buildMsgSubject({ area: 'directory', condition: 'directoryEntryShared' }),
+		observed: {
+			behavior:
+				isMSGError(sharedTreeErr) && sharedTreeErr.code === 'CYCLE' ? 'cycleRefused' : 'other',
+			format: 'msg',
+			errorCode: isMSGError(sharedTreeErr) ? sharedTreeErr.code : 'clear',
 		},
 	})
 

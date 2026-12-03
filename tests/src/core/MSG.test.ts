@@ -13,7 +13,10 @@ import {
 	MSG_HEADER_PROPERTY_START_OFFSET,
 	MSG_HEADER_SBAT_START_OFFSET,
 	MSG_PROP_CATEGORY_OFFSET,
+	MSG_PROP_CHILD_PROPERTY_OFFSET,
 	MSG_PROP_NAME_SIZE_OFFSET,
+	MSG_PROP_NEXT_PROPERTY_OFFSET,
+	MSG_PROP_PREVIOUS_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
 	MSG_PROP_START_BLOCK_OFFSET,
 	MSG_MAX_HIERARCHY_DEPTH,
@@ -356,8 +359,14 @@ describe('MSG — burn volume bound', () => {
 			const bytes = buildBurnFile(edge)
 			const overBytes = buildBurnFile(over)
 			const thrown = captureError(() => new MSG(overBytes))
+			const messages = new MSG(bytes).chain.messages
+			// each burned file also writes its header, tables, and sector padding, which the volume leaves out
+			const held = messages
+				.flatMap((message) => message.attachments)
+				.reduce((sum, attachment) => sum + attachment.bytes.byteLength, 0)
 
-			expect(new MSG(bytes).chain.messages).toHaveLength(edge.embeddings + 1)
+			expect(messages).toHaveLength(edge.embeddings + 1)
+			expect(held).toBeGreaterThan(64 * bytes.length)
 			expect(overBytes.length).toBe(bytes.length)
 			expect(computeBurnVolume(edge)).toBe(64 * bytes.length)
 			expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
@@ -1020,6 +1029,66 @@ describe('MSG — sector ownership', () => {
 		])
 	})
 
+	it('throws MSGError MALFORMED for a reached zero-length stream whose size field holds 0x80000000', () => {
+		const copy = new Uint8Array(buildBurnFile({ embeddings: 1, named: 0, empty: 1 }))
+		const entry = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_10000102', 'utf16le'))
+		new DataView(copy.buffer).setUint32(entry + MSG_PROP_SIZE_OFFSET, 0x80000000, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(entry % 128).toBe(0)
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.size] : thrown).toEqual([
+			'MALFORMED',
+			2147483648,
+		])
+	})
+
+	it('throws MSGError MALFORMED naming the root for a root entry whose size field holds 0x80000000', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') }]),
+		)
+		const view = new DataView(copy.buffer)
+		const root = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		view.setUint32(root + MSG_PROP_SIZE_OFFSET, 0x80000000, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(
+			isMSGError(thrown) ? [thrown.code, thrown.context?.index, thrown.context?.size] : thrown,
+		).toEqual(['MALFORMED', 0, 2147483648])
+	})
+
+	it('parses a storage entry whose size field holds 0x80000000 to the fields of the intact file', () => {
+		const bytes = buildMessageFile({
+			attachments: [{ streams: [[PROPERTY_TAGS.fileName, encodeUnicodeValue('a.txt')]] }],
+		})
+		const copy = new Uint8Array(bytes)
+		const storage = Buffer.from(copy).indexOf(
+			Buffer.from('__attach_version1.0_#00000000', 'utf16le'),
+		)
+		new DataView(copy.buffer).setUint32(storage + MSG_PROP_SIZE_OFFSET, 0x80000000, true)
+
+		expect(storage % 128).toBe(0)
+		expect(new MSG(copy).fields).toEqual(new MSG(bytes).fields)
+	})
+
+	it('parses a stream entry the directory tree does not reach whose size field holds 0x80000000 to the fields of the intact file', () => {
+		const bytes = buildMessageFile({
+			streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('Reached')]],
+		})
+		const copy = new Uint8Array(bytes)
+		const view = new DataView(copy.buffer)
+		const directory = (view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true) + 1) * MSG_SECTOR_SIZE
+		const slot =
+			Array.from({ length: MSG_SECTOR_SIZE / 128 }, (_, index) => directory + index * 128).find(
+				(offset) => copy[offset + MSG_PROP_CATEGORY_OFFSET] === 0,
+			) ?? -1
+		copy[slot + MSG_PROP_CATEGORY_OFFSET] = MSG_CATEGORY_DOCUMENT
+		view.setInt32(slot + MSG_PROP_START_BLOCK_OFFSET, 0, true)
+		view.setUint32(slot + MSG_PROP_SIZE_OFFSET, 0x80000000, true)
+
+		expect(slot).toBeGreaterThan(directory)
+		expect(new MSG(copy).fields).toEqual(new MSG(bytes).fields)
+	})
+
 	it('reads the small streams of a file whose header names sector 0 as the mini-FAT start', () => {
 		const bytes = buildCompoundFile([
 			{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') },
@@ -1043,6 +1112,127 @@ describe('MSG — sector ownership', () => {
 			view.getInt32(MSG_HEADER_SBAT_START_OFFSET, true),
 		]).toEqual([0, 1])
 		expect(new MSG(moved).fields?.subject).toBe('Built')
+	})
+})
+
+// `Archive` and `Mirror` are storages under the root; a test rewrites a child pointer to share one tree
+describe('MSG — a directory tree that reaches an entry twice', () => {
+	it('throws MSGError CYCLE naming the shared entry for storages whose child pointers name one tree of zero-length streams', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([
+				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Shared') },
+				{
+					name: 'Archive',
+					children: ['Ledger', 'Minutes', 'Roster'].map((name) => ({
+						name,
+						bytes: new Uint8Array(0),
+					})),
+				},
+				{ name: 'Mirror', children: [] },
+			]),
+		)
+		const view = new DataView(copy.buffer)
+		const archive = Buffer.from(copy).indexOf(Buffer.from('Archive\0', 'utf16le'))
+		const mirror = Buffer.from(copy).indexOf(Buffer.from('Mirror\0', 'utf16le'))
+		const shared = view.getInt32(archive + MSG_PROP_CHILD_PROPERTY_OFFSET, true)
+		view.setInt32(mirror + MSG_PROP_CHILD_PROPERTY_OFFSET, shared, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect([archive % 128, mirror % 128, shared > 0]).toEqual([0, 0, true])
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.index] : thrown).toEqual([
+			'CYCLE',
+			shared,
+		])
+	})
+
+	it('throws MSGError CYCLE naming the root for a storage whose child pointer names entry 0', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([
+				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Root child') },
+				{ name: 'Archive', children: [] },
+			]),
+		)
+		const archive = Buffer.from(copy).indexOf(Buffer.from('Archive\0', 'utf16le'))
+		new DataView(copy.buffer).setInt32(archive + MSG_PROP_CHILD_PROPERTY_OFFSET, 0, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(archive % 128).toBe(0)
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.index] : thrown).toEqual(['CYCLE', 0])
+	})
+
+	it('throws MSGError CYCLE for a stream of positive size that two storages reach', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([
+				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Shared') },
+				{ name: 'Archive', children: [{ name: 'Ledger', bytes: new Uint8Array(5000).fill(0x41) }] },
+				{ name: 'Mirror', children: [] },
+			]),
+		)
+		const view = new DataView(copy.buffer)
+		const archive = Buffer.from(copy).indexOf(Buffer.from('Archive\0', 'utf16le'))
+		const mirror = Buffer.from(copy).indexOf(Buffer.from('Mirror\0', 'utf16le'))
+		const shared = view.getInt32(archive + MSG_PROP_CHILD_PROPERTY_OFFSET, true)
+		view.setInt32(mirror + MSG_PROP_CHILD_PROPERTY_OFFSET, shared, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect([archive % 128, mirror % 128]).toEqual([0, 0])
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.index] : thrown).toEqual([
+			'CYCLE',
+			shared,
+		])
+	})
+
+	it('still parses two storages whose child pointers name one index past the directory', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([
+				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Shared') },
+				{ name: 'Archive', children: [] },
+				{ name: 'Mirror', children: [] },
+			]),
+		)
+		const view = new DataView(copy.buffer)
+		const archive = Buffer.from(copy).indexOf(Buffer.from('Archive\0', 'utf16le'))
+		const mirror = Buffer.from(copy).indexOf(Buffer.from('Mirror\0', 'utf16le'))
+		view.setInt32(archive + MSG_PROP_CHILD_PROPERTY_OFFSET, 9999, true)
+		view.setInt32(mirror + MSG_PROP_CHILD_PROPERTY_OFFSET, 9999, true)
+
+		expect([archive % 128, mirror % 128, copy.length / 128 < 9999]).toEqual([0, 0, true])
+		expect(new MSG(copy).fields?.subject).toBe('Shared')
+	})
+
+	it('still throws MSGError CYCLE for one index past the directory that a storage sibling tree names twice', () => {
+		const copy = new Uint8Array(
+			buildCompoundFile([
+				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Shared') },
+				{
+					name: 'Archive',
+					// names of one length sort by letter, so the middle name roots the sibling tree
+					children: ['Annual', 'Budget', 'Ledger'].map((name) => ({
+						name,
+						bytes: new Uint8Array(0),
+					})),
+				},
+			]),
+		)
+		const view = new DataView(copy.buffer)
+		const leaves = ['Annual', 'Ledger'].map((name) =>
+			Buffer.from(copy).indexOf(Buffer.from(`${name}\0`, 'utf16le')),
+		)
+		const links = leaves.map((leaf) => [
+			view.getInt32(leaf + MSG_PROP_PREVIOUS_PROPERTY_OFFSET, true),
+			view.getInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
+		])
+		for (const leaf of leaves) view.setInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, 9999, true)
+
+		const thrown = captureError(() => new MSG(copy))
+		expect(links).toEqual([
+			[-1, -1],
+			[-1, -1],
+		])
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.index] : thrown).toEqual([
+			'CYCLE',
+			9999,
+		])
 	})
 })
 
@@ -1324,6 +1514,77 @@ describe('MSG — a detached input buffer is refused with RANGE', () => {
 
 		expect(count).toBeGreaterThan(0)
 		expect(msg.chain.messages[0]?.attachments).toHaveLength(count ?? -1)
+	})
+})
+
+// a resizable buffer shrinks under a live view, which then lies out of bounds without being detached
+describe('MSG — an input view outside its resized buffer is refused with RANGE', () => {
+	it.each([
+		['an .eml input', 'message.eml'],
+		['a named .msg input', 'message.msg'],
+		['a raw input', undefined],
+	])('refuses %s whose Uint8Array view lies wholly outside its buffer', (_, name) => {
+		const buffer = new ArrayBuffer(64, { maxByteLength: 64 })
+		const bytes = new Uint8Array(buffer, 32, 16)
+		buffer.resize(8)
+		const thrown = captureError(() => new MSG(name === undefined ? bytes : { bytes, name }))
+
+		expect(isMSGError(thrown) ? thrown.code : thrown).toBe('RANGE')
+	})
+
+	it.each([
+		['a Uint8Array view whose offset is inside and whose end is outside', 40, false],
+		['a Buffer view wholly outside', 8, true],
+	])('refuses %s its buffer as an .eml input', (_, size, buffered) => {
+		const buffer = new ArrayBuffer(64, { maxByteLength: 64 })
+		const bytes = buffered ? Buffer.from(buffer, 32, 16) : new Uint8Array(buffer, 32, 16)
+		buffer.resize(size)
+		const thrown = captureError(() => new MSG({ bytes, name: 'message.eml' }))
+
+		expect(isMSGError(thrown) ? thrown.code : thrown).toBe('RANGE')
+	})
+
+	it.each([
+		['an empty view', 0],
+		['a length-tracking view', undefined],
+	])('parses %s still inside its buffer after a shrink as an .eml input', (_, length) => {
+		const buffer = new ArrayBuffer(64, { maxByteLength: 64 })
+		const bytes = new Uint8Array(buffer, 32, length)
+		buffer.resize(40)
+
+		expect(new MSG({ bytes, name: 'message.eml' }).chain.format).toBe('eml')
+	})
+})
+
+describe('MSG — an input buffer resized after construction', () => {
+	it('refuses attachment(0) and burn() with RANGE after a shrink below the span, and keeps chain unchanged', () => {
+		const fixture = readFixture('attachmentFiles.msg')
+		const buffer = new ArrayBuffer(fixture.length, { maxByteLength: fixture.length })
+		new Uint8Array(buffer).set(fixture)
+		const msg = new MSG(new Uint8Array(buffer, 0, fixture.length))
+		const before = msg.chain.messages[0]?.attachments.map((attachment) => attachment.bytes.slice())
+		buffer.resize(fixture.length - 1)
+		const attached = captureError(() => msg.attachment(0))
+		const burned = captureError(() => msg.burn())
+
+		expect(before?.length).toBeGreaterThan(0)
+		expect([attached, burned].map((thrown) => (isMSGError(thrown) ? thrown.code : thrown))).toEqual(
+			['RANGE', 'RANGE'],
+		)
+		expect(msg.chain.messages[0]?.attachments.map((attachment) => attachment.bytes)).toEqual(before)
+	})
+
+	it('returns the bytes attachment(0) and burn() returned before after a growth', () => {
+		const fixture = readFixture('attachmentFiles.msg')
+		const buffer = new ArrayBuffer(fixture.length, { maxByteLength: 2 * fixture.length })
+		new Uint8Array(buffer).set(fixture)
+		const msg = new MSG(new Uint8Array(buffer, 0, fixture.length))
+		const attached = msg.attachment(0).bytes
+		const burned = msg.burn()
+		buffer.resize(2 * fixture.length)
+
+		expect(attached.length).toBeGreaterThan(0)
+		expect([msg.attachment(0).bytes, msg.burn()]).toEqual([attached, burned])
 	})
 })
 

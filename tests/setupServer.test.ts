@@ -137,9 +137,10 @@ describe('MSG_BOUNDARIES', () => {
 })
 
 describe('MSG_CONDITIONS', () => {
-	it('exposes the msg condition catalog, the burn volume bound included', () => {
-		expect(MSG_CONDITIONS.length).toBe(33)
+	it('exposes the msg condition catalog, the burn volume bound and the shared directory entry included', () => {
+		expect(MSG_CONDITIONS.length).toBe(34)
 		expect(MSG_CONDITIONS).toContain('burnVolumeOverBound')
+		expect(MSG_CONDITIONS).toContain('directoryEntryShared')
 	})
 })
 
@@ -160,8 +161,11 @@ describe('buildMsgSubject', () => {
 describe('collectMsgCases', () => {
 	it('collects real msg parser, burner, and MIME observation cases', () => {
 		const cases = collectMsgCases()
-		expect(cases.length).toBe(33)
+		expect(cases.length).toBe(34)
 		expect(cases.map((entry) => entry.label)).toContain('burn/burnVolumeOverBound')
+		expect(
+			cases.find((entry) => entry.label === 'directory/directoryEntryShared')?.observed,
+		).toEqual({ behavior: 'cycleRefused', format: 'msg', errorCode: 'CYCLE' })
 	})
 })
 

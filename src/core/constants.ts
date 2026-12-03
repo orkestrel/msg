@@ -100,8 +100,8 @@ export const MSG_PROP_NO_INDEX = -1
  * property chain (`64`).
  *
  * @remarks
- * The sibling-chain and visited-set guards already bound each level; this caps the depth of the
- * recursion itself.
+ * The reached-entry guard bounds the entries the walk visits; this caps the depth of the recursion
+ * itself.
  */
 export const MSG_MAX_HIERARCHY_DEPTH = 64
 

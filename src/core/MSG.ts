@@ -149,9 +149,10 @@ export class MSG implements MSGInterface {
 	 * @param options - Parser configuration
 	 * @throws {@link MSGError} with code `UNSUPPORTED` when `options.encoding` names a label the
 	 * host's `TextDecoder` refuses, with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`, or `RANGE`
-	 * when the input cannot be parsed, and with code `RANGE` when the standalone burns of its
-	 * embedded messages and storages would write more than {@link MSG_MAX_BURN_FACTOR} times the
-	 * input's byte length, or when the input's buffer is detached
+	 * when the input cannot be parsed, and with code `RANGE` when the burn volume of its embedded
+	 * messages and storages, which counts each stream's length and one directory record per entry
+	 * of every standalone burn, passes {@link MSG_MAX_BURN_FACTOR} times the input's byte length,
+	 * or when the input's buffer is detached or resized below the input's span
 	 */
 	constructor(input: MSGInput, options?: MSGOptions) {
 		const buffer = isArrayBuffer(input)
@@ -162,6 +163,16 @@ export class MSG implements MSGInterface {
 		// a zero-length view over any live buffer constructs; only a detached buffer refuses it
 		if (!attempt(() => new DataView(buffer, 0, 0)).success) {
 			throw new MSGError('RANGE', 'the input buffer is detached; pass bytes whose buffer is intact')
+		}
+		if (!isArrayBuffer(input)) {
+			const view = isUint8Array(input) ? input : input.bytes
+			// `at` validates its receiver, so it throws for every view a resized buffer leaves out of bounds
+			if (!attempt(() => view.at(0)).success) {
+				throw new MSGError(
+					'RANGE',
+					'the input view lies outside its resized buffer; pass a view whose buffer still holds its bytes',
+				)
+			}
 		}
 		const encoding = options?.encoding
 		if (encoding !== undefined && !supportsEncoding(encoding)) {
@@ -279,7 +290,7 @@ export class MSG implements MSGInterface {
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
 	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or no longer holds the bytes the instance was built over
+	 * detached or resized below the span the instance was built over
 	 */
 	attachment(index: number): MSGAttachment {
 		this.#assertIntact()
@@ -295,8 +306,8 @@ export class MSG implements MSGInterface {
 	 *
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure
-	 * cannot be reconstituted, and with code `RANGE` when the input's buffer is detached or no
-	 * longer holds the bytes the instance was built over
+	 * cannot be reconstituted, and with code `RANGE` when the input's buffer is detached or
+	 * resized below the span the instance was built over
 	 */
 	burn(): Uint8Array {
 		if (this.#chain.format !== 'msg' || this.#fields === undefined) {
@@ -314,11 +325,10 @@ export class MSG implements MSGInterface {
 		return this.#burnFolder(root, false, undefined)
 	}
 
-	// `attachment` and `burn` read the input's stream bytes when called; a detached or shrunk
-	// buffer reads as a view whose span is gone, which a raw read would surface as a TypeError
+	// `attachment` and `burn` read the input's stream bytes when called; the fixed-length #view throws
+	// on `byteLength` once its buffer is detached or shrunk below the span
 	#assertIntact(): void {
-		const span = attempt(() => this.#view.byteLength)
-		if (!span.success || span.value !== this.#byteLength) {
+		if (!attempt(() => this.#view.byteLength).success) {
 			throw new MSGError(
 				'RANGE',
 				`the input buffer no longer holds the ${this.#byteLength} bytes the instance was built over; keep the buffer intact while the instance is read`,
@@ -632,7 +642,7 @@ export class MSG implements MSGInterface {
 			next: v.getInt32(offset + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
 			child: v.getInt32(offset + MSG_PROP_CHILD_PROPERTY_OFFSET, true),
 			start: v.getInt32(offset + MSG_PROP_START_BLOCK_OFFSET, true),
-			size: v.getInt32(offset + MSG_PROP_SIZE_OFFSET, true),
+			size: v.getUint32(offset + MSG_PROP_SIZE_OFFSET, true),
 		}
 	}
 
@@ -685,15 +695,16 @@ export class MSG implements MSGInterface {
 
 		const props = steps.flatMap((step) => step.entries)
 		if (props.length > 0) {
-			this.#buildHierarchy(props, 0, new Set<number>(), 0)
+			this.#buildHierarchy(props, 0, new Set<number>([0]), 0)
 		}
 		return props
 	}
 
+	// `reached` holds every entry the walk has reached, the root included, so each entry is walked once
 	#buildHierarchy(
 		props: MSGDirectoryEntry[],
 		nodeIndex: number,
-		visited: Set<number>,
+		reached: Set<number>,
 		depth: number,
 	): void {
 		const node = props[nodeIndex]
@@ -705,19 +716,9 @@ export class MSG implements MSGInterface {
 				max: MSG_MAX_HIERARCHY_DEPTH,
 			})
 		}
-		if (visited.has(nodeIndex)) {
-			throw new MSGError('CYCLE', `Directory hierarchy revisits property index ${nodeIndex}`, {
-				index: nodeIndex,
-			})
-		}
-		if (visited.size >= props.length) {
-			throw new MSGError('CYCLE', 'Directory hierarchy traversal exceeds total property count', {
-				limit: props.length,
-			})
-		}
-		visited.add(nodeIndex)
 		const children: number[] = []
 
+		// `reached` never holds an index past the directory, so this set refuses one named twice in one tree
 		const siblingVisited = new Set<number>([node.child])
 		const stack: Array<{ readonly emit: boolean; readonly index: number }> = [
 			{ emit: false, index: node.child },
@@ -732,8 +733,16 @@ export class MSG implements MSGInterface {
 			if (step.emit) {
 				children.push(step.index)
 			} else {
+				if (reached.has(step.index)) {
+					throw new MSGError(
+						'CYCLE',
+						`Directory tree reaches property index ${step.index} twice; each entry belongs to one storage`,
+						{ index: step.index },
+					)
+				}
+				reached.add(step.index)
 				if (current.category === MSG_CATEGORY_DIRECTORY) {
-					this.#buildHierarchy(props, step.index, visited, depth + 1)
+					this.#buildHierarchy(props, step.index, reached, depth + 1)
 				}
 				if (current.next !== MSG_PROP_NO_INDEX) {
 					if (siblingVisited.has(current.next)) {
@@ -782,7 +791,7 @@ export class MSG implements MSGInterface {
 		this.#miniClaims = new Int32Array(this.#sbat.length * this.#bigBlockLength)
 		for (const index of this.#reachEntries(0)) {
 			const entry = this.#properties[index]
-			if (entry === undefined || entry.size <= 0) continue
+			if (entry === undefined || entry.size === 0) continue
 			if (index > 0 && entry.category !== MSG_CATEGORY_DOCUMENT) continue
 			if (entry.size > this.#byteLength) {
 				throw new MSGError('MALFORMED', 'Directory entry size exceeds file bounds', {
@@ -828,7 +837,7 @@ export class MSG implements MSGInterface {
 		}
 	}
 
-	// #buildHierarchy refused a cycle and bounded the depth, so this recursion ends
+	// #buildHierarchy refused an entry reached twice and bounded the depth, so this recursion ends
 	#reachEntries(index: number): readonly number[] {
 		return [
 			index,
@@ -897,7 +906,7 @@ export class MSG implements MSGInterface {
 
 	// #claimSectors admitted the size and the chain of every stream entry this reads
 	#readEntry(entry: MSGDirectoryEntry): Uint8Array {
-		if (entry.size <= 0) return new Uint8Array(0)
+		if (entry.size === 0) return new Uint8Array(0)
 		if (entry.size < MSG_MINI_STREAM_CUTOFF) {
 			return this.#readSmallChainData(entry, this.#smallBlockChain(entry))
 		}

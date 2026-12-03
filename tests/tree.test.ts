@@ -54,7 +54,7 @@ describe('the msg decision matrix', () => {
 		const cases = filterMatrixDistinct(collectMsgCases())
 		const subjects = cases.map(({ subject }) => subject)
 
-		expect(cases.length).toBe(33)
+		expect(cases.length).toBe(34)
 		expect(scanMatrixCases(matrix, cases, 'ruled').map(describeMatrixFinding)).toEqual([])
 		expect(scanMatrixIdle(matrix, subjects, 'ruled').map(describeMatrixFinding)).toEqual([])
 	})

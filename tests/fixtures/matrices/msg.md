@@ -60,12 +60,13 @@ How sector tables guard against cycles, bad header starts, and large DIFAT alloc
 
 ## Directory entries and hierarchy cycles
 
-How directory name bounds, self-referential sibling/child chains, and MIME depth caps behave.
+How directory name bounds, self-referential sibling/child chains, directory entries reached twice, and MIME depth caps behave.
 
 | id     | area      | inputForm | boundary | condition               | behavior        | format | errorCode | why                                                                            | state | today |
 | ------ | --------- | --------- | -------- | ----------------------- | --------------- | ------ | --------- | ------------------------------------------------------------------------------ | ----- | ----- |
 | msg-17 | directory |           |          | clampedEntryName        | clampedInBounds | msg    | clear     | Oversized directory name lengths clamp to the 64-byte slot without RangeError. | holds |       |
 | msg-18 | directory |           |          | directoryChildSelfCycle | cycleRefused    | msg    | CYCLE     | A cyclic directory child or sibling chain terminates with CYCLE.               | holds |       |
+| msg-34 | directory |           |          | directoryEntryShared    | cycleRefused    | msg    | CYCLE     | Two storages whose child pointers name one entry refuse with CYCLE.            | holds |       |
 | msg-19 | directory |           | helper   | mimeNestingOverCap      | cycleRefused    | eml    | CYCLE     | Through parseMIMEPart, multipart nesting past MIME_MAX_DEPTH throws CYCLE.     | holds |       |
 
 ## Stream storage and entry bounds
