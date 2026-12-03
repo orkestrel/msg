@@ -13,3 +13,4 @@
 | 2026-12-03 | html-subjective and html-objective: HTML layer design round, rows H1 to H8 | planner, Claude Opus 5.5 | the HTML layer reconciliation commit |
 | 2026-12-03 | U2: R3, R4, R9 headers, R13 | opus, Claude Opus 5.5, objective lane | 263fbe7 |
 | 2026-12-03 | Reconciliation: H1 to H8 ruled, U9-0 and U9 added, R18 host floor found, three html defects routed to the html campaign | Orchestrator, Claude Opus 5.5 | `tmp/probes/html-layer.ts`, this plan |
+| 2026-12-03 | U3: R5 and R6 for `.eml`, enclosed messages and inline parts | opus, Claude Opus 5.5, objective lane | 89eee88 |
