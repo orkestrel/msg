@@ -205,7 +205,9 @@ None recorded.
 - codec 0.0.16 reads its Base64 walks through value tables (codec plan § State), and html 0.0.22 writes a carriage return as `&#13;` (html plan § State); both published on 2026-12-03, each registry `dist.shasum` equal to its release pack. On the two release packs, msg's `check`, `build`, and `test:guides` pass, and `test:src` fails only the CRLF render expectation (`tmp/lane/mc16-final.journal`).
 - The pin commit sets `@orkestrel/codec` `^0.0.16` and `@orkestrel/html` `^0.0.22` by one install from the registry. The CRLF render test expects `&#13;` before the line feed and reads the text back through `parseDocument`, and the § Sanitization policy step 1 sentence names the encoding. `format:check`, `lint:check`, `check`, `build`, `npm test`, and `test:distribution` exit 0, `test:src` 653 (`tmp/lane/msg-pin16-gates.journal`).
 - Process: the Orchestrator wrote two export lists to the scratchpad through a shell redirect.
-- Next action: the release commit bumps 0.0.22 to 0.0.23, then `compare.js`, `pins.js`, and the release chain in a fresh clone, then the publish on the user's one-time code.
+- The release commit f393e4a bumps 0.0.22 to 0.0.23: `compare.js` reads 4 files changed against the published 0.0.22, and `pins.js` reads 0 hits (`tmp/lane/msg-compare.journal`). The release chain passes in a fresh clone of f393e4a, 8 of 8 steps (`tmp/units/steps-0023/`), and the pack from that clone reads shasum `7b801cad1d7ed1050be01c14ff9500f04c10a765` (`tmp/packs/rel23/`). A consumer that installs only the pack loads it through ESM and CommonJS, parses a two-part `.eml`, gives the `cid:` image the handler's URL, drops the remote image's `src`, and renders a CRLF text body as `&#13;` and a line feed (`tmp/consumer23/probe.ts`).
+- Released: `@orkestrel/msg@0.0.23` on 2026-12-03 from `tmp/rel23` (f393e4a), on the user's one-time code. `window.js` reads the upload accepted and the registry tarball served; the registry's `dist.shasum` reads `7b801cad1d7ed1050be01c14ff9500f04c10a765`, the shasum of `tmp/packs/rel23/orkestrel-msg-0.0.23.tgz`, and its dependencies read `@orkestrel/codec` `^0.0.16` and `@orkestrel/html` `^0.0.22` (`tmp/units/publish--orkestrel-msg.log`).
+- Next action: none in this campaign; § Deferrals holds the open rows.
 
 ## Sequence
 
@@ -216,4 +218,4 @@ None recorded.
 5. Final document pass, the tree-wide gates once, and the release chain in a fresh clone.
 6. Release on the user's one-time code.
 
-Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Steps 2 to 5 are done (§ State); the release chain runs on the release commit. Next action: step 6.
+Step 1 is done. U0, U6, U1, U2, U3, U4, U5, U9, U7, and U8 are accepted (§ State). Steps 1 to 6 are done (§ State); 0.0.23 is released.
