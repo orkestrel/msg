@@ -1,41 +1,197 @@
 import { describe, it, expect } from 'vitest'
-import { decodeLossyUTF8, isMSGError, parseMIMEPart } from '@src/core'
-import { captureError } from '@orkestrel/test'
-import { buildEml, buildNestedMultipart } from '../../setup.js'
+import { isMSGError, MIME_MAX_DEPTH, parseMIMEPart } from '@src/core'
+import { captureError, requireValue } from '@orkestrel/test'
+import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
 
-// parsers.ts holds parseMIMEPart, the recursive raw-text-to-MIMEPart coercion
-// MSG.ts's construction path composes. Full end-to-end parsing behavior lives
-// in MSG.test.ts.
+// parsers.ts holds parseMIMEPart, the recursive bytes-to-MIMEPart coercion MSG.ts's
+// construction path composes. Full end-to-end parsing behavior lives in MSG.test.ts.
+// `asciiBytes` writes each character as the byte of its code unit.
+
+const MIXED = [['Content-Type', 'multipart/mixed; boundary="XYZ"']] as const
+const EVERY_BYTE = String.fromCharCode(...Array.from({ length: 256 }, (_, index) => index))
+
+// Each row reads [title, multipart body, expected child bodies].
+const DELIMITER_RULES: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+	[
+		'ignores the preamble and the epilogue',
+		'preamble text\r\n--XYZ\r\n\r\nA\r\n--XYZ--\r\nepilogue text\r\n--XYZ\r\n\r\nB',
+		['A'],
+	],
+	['skips an empty part', '--XYZ\r\n--XYZ\r\n\r\nA\r\n--XYZ--', ['A']],
+	[
+		'ends the last part at the body end when the close delimiter is missing',
+		'--XYZ\r\n\r\nA\r\nB',
+		['A\r\nB'],
+	],
+	[
+		'accepts transport padding after a delimiter',
+		'--XYZ \t\r\n\r\nA\r\n--XYZ-- \t\r\nafter',
+		['A'],
+	],
+	[
+		'keeps a line that extends the boundary',
+		'--XYZ\r\n\r\nA\r\n--XYZW\r\nB\r\n--XYZ--',
+		['A\r\n--XYZW\r\nB'],
+	],
+	['keeps a boundary that does not start a line', '--XYZ\r\n\r\nA --XYZ\r\n--XYZ--', ['A --XYZ']],
+	[
+		'excludes only the line end before a delimiter',
+		'--XYZ\r\n\r\nA\r\n\r\n--XYZ\r\n\r\nB\n\n--XYZ--',
+		['A\r\n', 'B\n'],
+	],
+	['splits at bare LF delimiter lines', '--XYZ\n\nA\n--XYZ\n\nB\n--XYZ--\n', ['A', 'B']],
+	['reads a close delimiter at the body end', '--XYZ\r\n\r\nA\r\n--XYZ--', ['A']],
+	[
+		'reads an open delimiter at the body end as an empty last part',
+		'--XYZ\r\n\r\nA\r\n--XYZ',
+		['A'],
+	],
+]
+
+// Each row reads [title, raw message, expected subject, expected body].
+const HEADER_RULES: ReadonlyArray<readonly [string, Uint8Array, string | undefined, string]> = [
+	[
+		'ends the header block at a CRLF empty line',
+		asciiBytes('Subject: Hi\r\n\r\nBody'),
+		'Hi',
+		'Body',
+	],
+	[
+		'ends the header block at a bare LF empty line',
+		asciiBytes('Subject: Hi\n\nBody'),
+		'Hi',
+		'Body',
+	],
+	['reads a header-only input with an empty body', asciiBytes('Subject: Hi\r\n'), 'Hi', ''],
+	[
+		'reads an opening empty line as an empty header block',
+		asciiBytes('\r\nSubject: Hi'),
+		undefined,
+		'Subject: Hi',
+	],
+	['reads empty input as an empty part', new Uint8Array(0), undefined, ''],
+	[
+		'decodes a strict UTF-8 header block as UTF-8',
+		new TextEncoder().encode('Subject: Café €\r\n\r\nx'),
+		'Café €',
+		'x',
+	],
+	[
+		'decodes a header block that is not strict UTF-8 as windows-1252',
+		asciiBytes('Subject: Caf\xe9 \x80\r\n\r\nx'),
+		'Café €',
+		'x',
+	],
+]
 
 describe('parseMIMEPart', () => {
 	it('parses a small multipart message into its child parts', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[['Content-Type', 'multipart/mixed; boundary="XYZ"']],
-				'--XYZ\r\nContent-Type: text/plain\r\n\r\nHello\r\n--XYZ\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--XYZ--',
-			),
+		const raw = buildEml(
+			MIXED,
+			'--XYZ\r\nContent-Type: text/plain\r\n\r\nHello\r\n--XYZ\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--XYZ--',
 		)
 
 		const part = parseMIMEPart(raw)
 
 		expect(part.parts).toHaveLength(2)
 		expect(part.parts[0]?.headers.get('content-type')?.value).toBe('text/plain')
-		expect(part.parts[0]?.body).toBe('Hello')
+		expect(part.parts[0]?.body).toEqual(asciiBytes('Hello'))
 		expect(part.parts[1]?.headers.get('content-type')?.value).toBe('text/html')
-		expect(part.parts[1]?.body).toBe('<p>Hi</p>')
+		expect(part.parts[1]?.body).toEqual(asciiBytes('<p>Hi</p>'))
 	})
 
 	it('parses a non-multipart message with an empty parts list', () => {
-		const raw = decodeLossyUTF8(buildEml([['Content-Type', 'text/plain']], 'just text'))
-		const part = parseMIMEPart(raw)
+		const part = parseMIMEPart(buildEml([['Content-Type', 'text/plain']], 'just text'))
 		expect(part.parts).toEqual([])
-		expect(part.body).toBe('just text')
+		expect(part.body).toEqual(asciiBytes('just text'))
 	})
 
-	it('throws MSGError CYCLE once nesting exceeds the maximum depth', () => {
-		const raw = decodeLossyUTF8(buildNestedMultipart(60))
+	it('keeps every byte value of a binary part', () => {
+		const raw = buildEml(
+			MIXED,
+			`--XYZ\r\nContent-Type: application/octet-stream\r\n\r\n${EVERY_BYTE}\r\n--XYZ--\r\n`,
+		)
+		expect(parseMIMEPart(raw).parts[0]?.body).toEqual(asciiBytes(EVERY_BYTE))
+	})
 
-		const thrown = captureError(() => parseMIMEPart(raw))
+	it('keeps every byte value of a single-part body, CR bytes included', () => {
+		const part = parseMIMEPart(buildEml([['Content-Type', 'application/octet-stream']], EVERY_BYTE))
+		expect(part.body).toEqual(asciiBytes(EVERY_BYTE))
+	})
+
+	it('keeps CRLF line ends inside a part and LF line ends in its bare LF twin', () => {
+		const crlf = parseMIMEPart(buildEml(MIXED, '--XYZ\r\n\r\nLine one\r\nLine two\r\n--XYZ--'))
+		const lf = parseMIMEPart(
+			asciiBytes(`Content-Type: ${MIXED[0][1]}\n\n--XYZ\n\nLine one\nLine two\n--XYZ--`),
+		)
+		expect(crlf.parts[0]?.body).toEqual(asciiBytes('Line one\r\nLine two'))
+		expect(lf.parts[0]?.body).toEqual(asciiBytes('Line one\nLine two'))
+	})
+
+	it.each(DELIMITER_RULES)(
+		'follows RFC 2046 delimiter lines as it %s',
+		(_title, body, expected) => {
+			const part = parseMIMEPart(buildEml(MIXED, body))
+			expect(part.parts.map((child) => Array.from(child.body))).toEqual(
+				expected.map((text) => Array.from(asciiBytes(text))),
+			)
+		},
+	)
+
+	it.each(HEADER_RULES)(
+		'splits the header block from the body as it %s',
+		(_title, raw, subject, body) => {
+			const part = parseMIMEPart(raw)
+			expect(part.headers.get('subject')?.value).toBe(subject)
+			expect(part.body).toEqual(asciiBytes(body))
+		},
+	)
+
+	it('returns every body as a view over the input bytes, the container body included', () => {
+		const raw = buildEml(MIXED, '--XYZ\r\n\r\nA\r\n--XYZ--')
+		const part = parseMIMEPart(raw)
+		const child = requireValue(part.parts[0])
+		expect(part.body.buffer).toBe(raw.buffer)
+		expect(part.body.byteOffset).toBe(`Content-Type: ${MIXED[0][1]}\r\n\r\n`.length)
+		expect(part.body).toEqual(asciiBytes('--XYZ\r\n\r\nA\r\n--XYZ--'))
+		expect(child.body.buffer).toBe(raw.buffer)
+	})
+
+	it('parses nested multipart parts recursively', () => {
+		const raw = buildEml(
+			MIXED,
+			'--XYZ\r\nContent-Type: multipart/alternative; boundary=IN\r\n\r\n--IN\r\n\r\nA\r\n--IN\r\n\r\nB\r\n--IN--\r\n--XYZ--',
+		)
+		const inner = requireValue(parseMIMEPart(raw).parts[0])
+		expect(inner.parts.map((child) => Array.from(child.body))).toEqual([[0x41], [0x42]])
+	})
+
+	it.each([
+		['an empty boundary', 'multipart/mixed; boundary=""'],
+		['no boundary', 'multipart/mixed'],
+		['a boundary on a non-multipart type', 'text/plain; boundary="XYZ"'],
+	])('returns no children for %s', (_title, contentType) => {
+		const body = '--\r\n\r\nA\r\n--XYZ\r\n\r\nB\r\n--XYZ--\r\n----'
+		const part = parseMIMEPart(buildEml([['Content-Type', contentType]], body))
+		expect(part.parts).toEqual([])
+		expect(part.body).toEqual(asciiBytes(body))
+	})
+
+	it.each([-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])(
+		'throws MSGError RANGE for the depth %s',
+		(depth) => {
+			const thrown = captureError(() => parseMIMEPart(asciiBytes('Subject: Hi\r\n\r\nx'), depth))
+			expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+			expect(isMSGError(thrown) && thrown.context?.depth).toBe(depth)
+		},
+	)
+
+	it('parses nesting at the maximum depth', () => {
+		expect(() => parseMIMEPart(buildNestedMultipart(MIME_MAX_DEPTH))).not.toThrow()
+	})
+
+	it('throws MSGError CYCLE when nesting exceeds the maximum depth', () => {
+		const thrown = captureError(() => parseMIMEPart(buildNestedMultipart(MIME_MAX_DEPTH + 1)))
 
 		expect(isMSGError(thrown)).toBe(true)
 		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')

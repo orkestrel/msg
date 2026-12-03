@@ -413,7 +413,7 @@ export function collectMsgCases(): readonly MatrixCase[] {
 		},
 	})
 
-	const mimeRaw = new TextDecoder().decode(buildNestedMultipart(MIME_MAX_DEPTH + 2))
+	const mimeRaw = buildNestedMultipart(MIME_MAX_DEPTH + 2)
 	const mimeCycleErr = captureError(() => parseMIMEPart(mimeRaw))
 	cases.push({
 		label: 'directory/mimeNestingOverCap',

@@ -501,7 +501,7 @@ export function extractMessage(part: MIMEPart): EmailMessage {
 			.trim()
 			.toLowerCase()
 		const encoding = (transferEncoding?.value ?? '7bit').trim()
-		const charset = contentType?.params.get('charset') ?? 'utf-8'
+		const charset = contentType?.params.get('charset')
 		const dispositionKind = (disposition?.value ?? '').trim().toLowerCase()
 
 		if (primaryType.startsWith('multipart/')) {

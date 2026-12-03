@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest'
 import {
 	MSG,
+	burnCFB,
 	createMSG,
 	isMSGError,
 	isMSGFile,
+	MSG_CATEGORY_DOCUMENT,
+	MSG_CATEGORY_ROOT,
 	MSG_HEADER_BAT_COUNT_OFFSET,
 	MSG_HEADER_BAT_START_OFFSET,
 	MSG_HEADER_PROPERTY_START_OFFSET,
@@ -32,6 +35,28 @@ describe('MSG — eml input', () => {
 		expect(msg.chain.format).toBe('eml')
 		expect(msg.chain.messages.length).toBe(1)
 		expect(msg.fields).toBeUndefined()
+	})
+
+	it('decodes an 8bit text body in its declared charset', () => {
+		const bytes = buildEml(
+			[['Content-Type', 'text/plain; charset=iso-8859-1']],
+			'Caf\xe9 \x93q\x94',
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		expect(message.text).toBe('Café “q”')
+	})
+
+	it('keeps every byte of a binary attachment and leaves it intact after the input changes', () => {
+		const every = String.fromCharCode(...Array.from({ length: 256 }, (_, index) => index))
+		const bytes = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="ZZ"']],
+			'--ZZ\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n' +
+				`Content-Disposition: attachment; filename="all.bin"\r\n\r\n${every}\r\n--ZZ--\r\n`,
+		)
+		const message = requireValue(new MSG({ bytes, name: 'message.eml' }).chain.messages[0])
+		bytes.fill(0)
+		const attachment = requireValue(message.attachments[0])
+		expect(Array.from(attachment.bytes)).toEqual(Array.from({ length: 256 }, (_, index) => index))
 	})
 })
 
@@ -150,6 +175,21 @@ describe('MSG — a directory entry name-size field set to an adversarial value'
 		// bounds — either parse succeeds outright, or any failure surfaces
 		// as a typed MSGError, never a raw RangeError.
 		expect(instance !== undefined || isMSGError(thrown)).toBe(true)
+	})
+})
+
+describe('MSG — a directory entry name-size field set to an odd byte count', () => {
+	it('reads the whole code units the odd size holds, parsing as the even size beside it does', () => {
+		const bytes = readFixture('test.msg')
+		const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		const propertyStart = header.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true)
+		const nameSizeOffset = (propertyStart + 1) * bigBlockSizeOf(bytes) + MSG_PROP_NAME_SIZE_OFFSET
+
+		const odd = new MSG(toArrayBuffer(patchBytes(bytes, [[nameSizeOffset, 11]])))
+		const even = new MSG(toArrayBuffer(patchBytes(bytes, [[nameSizeOffset, 12]])))
+
+		expect(odd.fields?.subject).toBe('asdf')
+		expect(odd.fields?.subject).toBe(even.fields?.subject)
 	})
 })
 
@@ -288,21 +328,44 @@ describe('MSG — burn() round-trip', () => {
 // === encoding option
 
 describe('MSG — encoding option', () => {
+	const cyrillic = new Uint8Array([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2])
+	const burned = burnCFB([
+		{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: [1] },
+		{
+			name: '__substg1.0_0037001E',
+			category: MSG_CATEGORY_DOCUMENT,
+			length: cyrillic.length,
+			provider: () => cyrillic,
+		},
+	])
+
 	it('parses successfully with { encoding: "latin1" }', () => {
 		const msg = new MSG(toArrayBuffer(readFixture('test.msg')), { encoding: 'latin1' })
 		expect(msg.fields?.category).toBe('msg')
 	})
 
-	it('produces the same result as the default (windows-1252) encoding for this fixture', () => {
-		const defaultMsg = new MSG(toArrayBuffer(readFixture('test.msg')))
-		const latin1Msg = new MSG(toArrayBuffer(readFixture('test.msg')), { encoding: 'latin1' })
+	it('decodes a PT_STRING8 subject in the named encoding', () => {
+		expect(new MSG(burned, { encoding: 'windows-1251' }).fields?.subject).toBe('Привет')
+	})
 
-		// Both parse the same fixture successfully; whether the ANSI-decoded
-		// fields differ depends on whether any non-Unicode string field in
-		// this fixture actually contains a high byte (0x80-0x9F), which
-		// windows-1252 and latin1 map differently.
-		expect(latin1Msg.fields?.category).toBe('msg')
-		expect(defaultMsg.fields?.category).toBe('msg')
+	it('decodes a PT_STRING8 subject as windows-1252 when no encoding is named', () => {
+		expect(new MSG(burned).fields?.subject).toBe('Ïðèâåò')
+	})
+
+	it('throws MSGError UNSUPPORTED naming the encoding the host refuses', () => {
+		const thrown = captureError(
+			() => new MSG(toArrayBuffer(readFixture('test.msg')), { encoding: 'x-unknown' }),
+		)
+		expect(isMSGError(thrown) && thrown.code).toBe('UNSUPPORTED')
+		expect(isMSGError(thrown) && thrown.context?.encoding).toBe('x-unknown')
+	})
+
+	it('refuses an unsupported encoding before reading eml input', () => {
+		const bytes = buildEml([['Subject', 'Hi']], 'body')
+		const thrown = captureError(
+			() => new MSG({ bytes, name: 'message.eml' }, { encoding: 'utf-7' }),
+		)
+		expect(isMSGError(thrown) && thrown.code).toBe('UNSUPPORTED')
 	})
 })
 

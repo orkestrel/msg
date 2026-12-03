@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import type { EmailMessage, MSGBurnerEntry, MSGFieldData } from '@src/core'
 import {
 	burnCFB,
-	decodeLossyUTF8,
 	extractMessage,
 	extractMessageFromMSG,
 	isMSGError,
@@ -493,25 +492,23 @@ describe('burnCFB — allocation boundaries (round-trip)', () => {
 
 describe('extractMessage', () => {
 	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[
-					['From', 'Alice <alice@example.com>'],
-					['To', 'bob@example.com, carol@example.com'],
-					['Cc', 'dave@example.com'],
-					['Subject', 'Hello'],
-					['Date', 'Fri, 15 Mar 2024 12:34:56 GMT'],
-					['Content-Type', 'multipart/mixed; boundary="AAA"'],
-				],
+		const raw = buildEml(
+			[
+				['From', 'Alice <alice@example.com>'],
+				['To', 'bob@example.com, carol@example.com'],
+				['Cc', 'dave@example.com'],
+				['Subject', 'Hello'],
+				['Date', 'Fri, 15 Mar 2024 12:34:56 GMT'],
+				['Content-Type', 'multipart/mixed; boundary="AAA"'],
+			],
+			'--AAA\r\n' +
+				'Content-Type: text/plain\r\n\r\n' +
+				'Body text\r\n' +
 				'--AAA\r\n' +
-					'Content-Type: text/plain\r\n\r\n' +
-					'Body text\r\n' +
-					'--AAA\r\n' +
-					'Content-Type: text/plain\r\n' +
-					'Content-Disposition: attachment; filename="file.txt"\r\n\r\n' +
-					'attachment content\r\n' +
-					'--AAA--',
-			),
+				'Content-Type: text/plain\r\n' +
+				'Content-Disposition: attachment; filename="file.txt"\r\n\r\n' +
+				'attachment content\r\n' +
+				'--AAA--',
 		)
 
 		const part = parseMIMEPart(raw)
@@ -528,19 +525,17 @@ describe('extractMessage', () => {
 		const [attachment] = message.attachments
 		expect(attachment?.name).toBe('file.txt')
 		expect(attachment?.mimeType).toBe('text/plain')
-		expect(decodeLossyUTF8(requireValue(attachment).bytes)).toBe('attachment content')
+		expect(new TextDecoder().decode(requireValue(attachment).bytes)).toBe('attachment content')
 	})
 
 	it('extracts from/to/cc/subject/text from a MIME tree', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[
-					['From', 'Alice <alice@example.com>'],
-					['To', 'bob@example.com'],
-					['Subject', 'Hello'],
-				],
-				'Body text',
-			),
+		const raw = buildEml(
+			[
+				['From', 'Alice <alice@example.com>'],
+				['To', 'bob@example.com'],
+				['Subject', 'Hello'],
+			],
+			'Body text',
 		)
 		const part = parseMIMEPart(raw)
 		const message = extractMessage(part)
@@ -552,36 +547,58 @@ describe('extractMessage', () => {
 	})
 
 	it('leaves date undefined when the Date header is absent', () => {
-		const raw = decodeLossyUTF8(buildEml([['Content-Type', 'text/plain']], 'no date here'))
+		const raw = buildEml([['Content-Type', 'text/plain']], 'no date here')
 		const message = extractMessage(parseMIMEPart(raw))
 		expect(message.date).toBeUndefined()
 	})
 
 	it('leaves date undefined when the Date header is malformed', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[
-					['Date', 'not a real date'],
-					['Content-Type', 'text/plain'],
-				],
-				'body',
-			),
+		const raw = buildEml(
+			[
+				['Date', 'not a real date'],
+				['Content-Type', 'text/plain'],
+			],
+			'body',
 		)
 		const message = extractMessage(parseMIMEPart(raw))
 		expect(message.date).toBeUndefined()
 	})
 
 	it('collects an html part separately from a text part', () => {
-		const raw = decodeLossyUTF8(
-			buildEml(
-				[['Content-Type', 'multipart/mixed; boundary="BBB"']],
-				'--BBB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n' +
-					'--BBB\r\nContent-Type: text/html\r\n\r\n<p>html body</p>\r\n--BBB--',
-			),
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="BBB"']],
+			'--BBB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n' +
+				'--BBB\r\nContent-Type: text/html\r\n\r\n<p>html body</p>\r\n--BBB--',
 		)
 		const message = extractMessage(parseMIMEPart(raw))
 		expect(message.text).toBe('plain body')
 		expect(message.html).toBe('<p>html body</p>')
+	})
+
+	it('decodes a text body in its declared charset', () => {
+		const raw = buildEml(
+			[['Content-Type', 'text/plain; charset=koi8-r']],
+			'\xf0\xd2\xc9\xd7\xc5\xd4',
+		)
+		expect(extractMessage(parseMIMEPart(raw)).text).toBe('Привет')
+	})
+
+	it('decodes a text body with no charset parameter in the inferred charset', () => {
+		const raw = buildEml([['Content-Type', 'text/plain']], 'Caf\xe9 \x80')
+		expect(extractMessage(parseMIMEPart(raw)).text).toBe('Café €')
+	})
+
+	it('keeps every byte of an 8bit attachment', () => {
+		const every = String.fromCharCode(...Array.from({ length: 256 }, (_, index) => index))
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="CCC"']],
+			'--CCC\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: 8bit\r\n' +
+				`Content-Disposition: attachment; filename="all.bin"\r\n\r\n${every}\r\n--CCC--`,
+		)
+		const [attachment] = extractMessage(parseMIMEPart(raw)).attachments
+		expect(Array.from(requireValue(attachment).bytes)).toEqual(
+			Array.from({ length: 256 }, (_, index) => index),
+		)
 	})
 })
 

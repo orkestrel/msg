@@ -3,7 +3,7 @@
  * binary) files into a structured email chain, and — for .msg input —
  * exposes the raw MAPI field tree plus attachment/burn access. Parsing
  * is eager: the constructor either fully parses the input or throws a
- * typed {@link MSGError}. A pure-ES MIME parser handles .eml, and native
+ * typed {@link MSGError}. A byte-level MIME parser handles .eml, and native
  * DataView operations handle the CFB format. Runtime type tests come from
  * `@orkestrel/contract`.
  */
@@ -74,14 +74,15 @@ import {
 	MSG_MAPI_RECIPIENT_BCC,
 	MSG_BURNER_NAME_MAX,
 	MSG_MAX_HIERARCHY_DEPTH,
+	FALLBACK_CHARSET,
 } from './constants.js'
 import {
-	decodeLossyUTF8,
 	detectFormat,
 	isMSGFile,
 	truncateAtNull,
 	readUTF16String,
 	decodeText,
+	supportsEncoding,
 	fileTimeToUTCString,
 	toHexLower,
 	readMicrosoftUUID,
@@ -138,10 +139,19 @@ export class MSG implements MSGInterface {
 	 *
 	 * @param input - Raw MSG bytes, or an {@link EmailInput} for EML/MSG parsing
 	 * @param options - Parser configuration
-	 * @throws {@link MSGError} with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`,
-	 * or `RANGE` when the input cannot be parsed
+	 * @throws {@link MSGError} with code `UNSUPPORTED` when `options.encoding` names a label the
+	 * host's `TextDecoder` refuses, and with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`, or `RANGE`
+	 * when the input cannot be parsed
 	 */
 	constructor(input: MSGInput, options?: MSGOptions) {
+		const encoding = options?.encoding
+		if (encoding !== undefined && !supportsEncoding(encoding)) {
+			throw new MSGError(
+				'UNSUPPORTED',
+				`encoding ${JSON.stringify(encoding)} — the host decodes no text under that label; pass a WHATWG Encoding Standard label such as "windows-1252"`,
+				{ encoding },
+			)
+		}
 		this.#options = { ...(options ?? {}) }
 
 		const raw = isUint8Array(input) || isArrayBuffer(input)
@@ -196,8 +206,7 @@ export class MSG implements MSGInterface {
 			const message = extractMessageFromMSG(source)
 			this.#chain = { format: 'msg', messages: [message] }
 		} else {
-			const text = decodeLossyUTF8(bytes)
-			const root = parseMIMEPart(text)
+			const root = parseMIMEPart(bytes)
 			const message = extractMessage(root)
 			this.#chain = { format: 'eml', messages: [message] }
 		}
@@ -494,8 +503,9 @@ export class MSG implements MSGInterface {
 		if (nameBytes < 2) return ''
 		// The fixed 64-byte CFB name field holds at most 32 UTF-16 units
 		// including the NUL terminator, so an untrusted name-size field is
-		// clamped to that field's own capacity before it is ever read.
-		const charCount = Math.min(nameBytes / 2 - 1, MSG_BURNER_NAME_MAX)
+		// clamped to that field's own capacity before it is ever read; an odd size reads the whole
+		// code units it holds.
+		const charCount = Math.min(Math.floor(nameBytes / 2) - 1, MSG_BURNER_NAME_MAX)
 		return truncateAtNull(readUTF16String(this.#view, offset, charCount))
 	}
 
@@ -1107,7 +1117,9 @@ export class MSG implements MSGInterface {
 	}
 
 	#decodeValue(decodeAs: string | undefined, bytes: Uint8Array): unknown {
-		if (decodeAs === 'string') return truncateAtNull(decodeText(bytes, this.#options.encoding))
+		if (decodeAs === 'string') {
+			return truncateAtNull(decodeText(bytes, this.#options.encoding ?? FALLBACK_CHARSET) ?? '')
+		}
 		if (decodeAs === 'unicode') {
 			const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
 			return truncateAtNull(readUTF16String(view, 0, Math.floor(bytes.length / 2)))

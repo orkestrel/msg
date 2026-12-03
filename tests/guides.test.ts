@@ -47,16 +47,17 @@ await new GuideCommand({
 		compareCFBName,
 		computeSectors,
 		createMSG,
+		decodeMIMEBase64,
 		decodeMIMEEncoding,
 		decodeMIMEText,
-		decodeLossyUTF8,
-		decodeLossyWindows1252,
+		decodeQuotedPrintable,
+		decodeText,
 		detectFormat,
-		encodeLossyUTF8,
 		extractMessage,
 		extractMessageFromMSG,
 		fileTimeToUTCString,
 		formatEmailAddress,
+		inferCharset,
 		inferExtension,
 		isEmailAttachment,
 		isEmailChain,
@@ -70,8 +71,8 @@ await new GuideCommand({
 		parseMIMEPart,
 		readMicrosoftUUID,
 		readUTF16String,
-		resolveEncoding,
 		roundUpToMultiple,
+		supportsEncoding,
 		toHexLower,
 		truncateAtNull,
 	} = await import('@src/core')
@@ -222,14 +223,20 @@ await new GuideCommand({
 			expect(compareCFBName('a', 'b')).toBeLessThan(0)
 			expect(isMSGFile(new DataView(new Uint8Array(8).buffer))).toBe(false)
 			expect(detectFormat('message.eml', undefined)).toBe('eml')
-			expect(decodeLossyWindows1252(new Uint8Array([65]))).toBe('A')
-			expect(resolveEncoding('utf-8')).toBe('utf-8')
+			expect(decodeText(new Uint8Array([0xe9]), 'windows-1252')).toBe('é')
+			expect(decodeText(new Uint8Array([0x41]), 'x-unknown')).toBeUndefined()
+			expect(supportsEncoding('koi8-r')).toBe(true)
+			expect(inferCharset(new Uint8Array([0xe9]))).toBe('windows-1252')
 			expect(formatEmailAddress('A', 'a@x.dev')).toBe('A <a@x.dev>')
 			expect(inferExtension('image/png')).toBe('.png')
-			expect(decodeMIMEEncoding('aGk=', 'base64')).toStrictEqual(new Uint8Array([104, 105]))
-			expect(decodeMIMEText('aGk=', 'base64', 'utf-8')).toBe('hi')
-			expect(encodeLossyUTF8('hi')).toStrictEqual(new Uint8Array([104, 105]))
-			expect(decodeLossyUTF8(new Uint8Array([65]))).toBe('A')
+
+			const encoded = new TextEncoder().encode('aGk=')
+			expect(decodeMIMEBase64(encoded)).toStrictEqual(new Uint8Array([104, 105]))
+			expect(decodeQuotedPrintable(new TextEncoder().encode('h=69'))).toStrictEqual(
+				new Uint8Array([104, 105]),
+			)
+			expect(decodeMIMEEncoding(encoded, 'base64')).toStrictEqual(new Uint8Array([104, 105]))
+			expect(decodeMIMEText(encoded, 'base64', 'utf-8')).toBe('hi')
 		})
 
 		it('reads the Helpers fence trailing block, whose values the comments describe', () => {
@@ -259,7 +266,7 @@ await new GuideCommand({
 		})
 
 		it('projects the Shapers fence MIME tree and MSG field tree into the documented messages', () => {
-			const part = parseMIMEPart('Subject: Hi\n\nBody text')
+			const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 
 			expect(extractMessage(part)).toStrictEqual({
 				from: '',
@@ -286,9 +293,9 @@ await new GuideCommand({
 		})
 
 		it('parses the Parsers fence text into the documented tree', () => {
-			const part = parseMIMEPart('Subject: Hi\n\nBody text')
+			const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 
-			expect(part.body).toBe('Body text')
+			expect(part.body).toStrictEqual(new TextEncoder().encode('Body text'))
 			expect(part.parts).toStrictEqual([])
 			expect(part.headers.get('subject')?.value).toBe('Hi')
 		})

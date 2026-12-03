@@ -14,13 +14,15 @@ export function isEmailFormat(value: unknown): value is EmailFormat {
 
 /**
  * Narrows an unknown value to an {@link EmailAttachment}: a total from-unknown guard over
- * `name`, `mimeType`, and `bytes`.
+ * `name`, `mimeType`, `bytes`, and the optional `id`.
  *
  * @param value - Value to test
- * @returns True if `value` structurally matches {@link EmailAttachment}; false otherwise
+ * @returns True if `value` structurally matches {@link EmailAttachment}; false otherwise, an own
+ * `id` that is not a string included
  */
 export function isEmailAttachment(value: unknown): value is EmailAttachment {
 	if (!isRecord(value)) return false
+	if (Object.hasOwn(value, 'id') && !isString(value.id)) return false
 	return isString(value.name) && isString(value.mimeType) && isUint8Array(value.bytes)
 }
 

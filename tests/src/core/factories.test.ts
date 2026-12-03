@@ -60,4 +60,13 @@ describe('createMSG — failure', () => {
 		if (!isFailure(result)) throw new Error('unreachable')
 		expect(isMSGError(result.error)).toBe(true)
 	})
+
+	it('returns a Failure naming an encoding the host refuses', () => {
+		const result = createMSG(readFixture('test.msg'), { encoding: 'x-unknown' })
+
+		expect(isFailure(result)).toBe(true)
+		if (!isFailure(result)) throw new Error('unreachable')
+		expect(isMSGError(result.error) && result.error.code).toBe('UNSUPPORTED')
+		expect(isMSGError(result.error) && result.error.context?.encoding).toBe('x-unknown')
+	})
 })

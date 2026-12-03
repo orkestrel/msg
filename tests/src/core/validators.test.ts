@@ -73,6 +73,15 @@ describe('isEmailAttachment', () => {
 	it('rejects a wrong-typed bytes field', () => {
 		expect(isEmailAttachment({ ...validAttachment, bytes: [1, 2, 3, 4] })).toBe(false)
 	})
+
+	it('accepts a string id, the empty string included', () => {
+		expect(isEmailAttachment({ ...validAttachment, id: 'logo@example.com' })).toBe(true)
+		expect(isEmailAttachment({ ...validAttachment, id: '' })).toBe(true)
+	})
+
+	it.each([42, null, undefined, ['logo@example.com']])('rejects the own id %j', (id) => {
+		expect(isEmailAttachment({ ...validAttachment, id })).toBe(false)
+	})
 })
 
 describe('isEmailMessage', () => {

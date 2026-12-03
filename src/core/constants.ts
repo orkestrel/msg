@@ -361,6 +361,16 @@ export const MSG_PIDLIDS: Readonly<Record<string, Readonly<Record<number, string
 		}),
 	})
 
+/**
+ * Holds the host's non-fatal UTF-16LE decoder, which `readUTF16String` delegates to.
+ *
+ * @remarks
+ * An unpaired surrogate decodes as U+FFFD, and `ignoreBOM` keeps a leading FF FE as U+FEFF where
+ * the default strips it. A call without the `stream` option starts from a fresh state, so one
+ * decode leaves nothing behind for the next.
+ */
+export const UTF16LE_DECODER = new TextDecoder('utf-16le', { ignoreBOM: true })
+
 // === MSGBurner
 
 /**
@@ -427,10 +437,15 @@ export const EML_MIME_TYPES: readonly string[] = Object.freeze(['message/rfc822'
 export const MSG_MIME_TYPES: readonly string[] = Object.freeze(['application/vnd.ms-outlook'])
 
 /**
- * Names the charset `resolveEncoding` falls back to when a MIME part body's label is
- * unrecognized (`'utf-8'`).
+ * Names the charset a byte run that is not strict UTF-8 decodes in when no usable label names
+ * one (`'windows-1252'`).
+ *
+ * @remarks
+ * `inferCharset` answers it for a MIME header block or body with no charset or a refused one,
+ * and a `PT_STRING8` MSG property decodes in it when `MSGOptions.encoding` is absent. The
+ * WHATWG Encoding Standard maps `iso-8859-1`, `latin1`, and `us-ascii` to this label.
  */
-export const FALLBACK_CHARSET = 'utf-8'
+export const FALLBACK_CHARSET = 'windows-1252'
 
 /**
  * Names the file name `extractMessage` falls back to for an attachment part carrying no
@@ -470,32 +485,3 @@ export const MIME_EXTENSIONS: ReadonlyMap<string, string> = new Map([
  * Guards against a pathological or malformed MIME tree driving unbounded recursion.
  */
 export const MIME_MAX_DEPTH = 50
-
-/**
- * Holds the minimum valid code point for each UTF-8 sequence length, keyed by the number of
- * continuation bytes (1, 2, or 3).
- *
- * @remarks
- * Enforces the WHATWG requirement that a sequence encode the shortest possible form: `decodeLossyUTF8`
- * rejects an overlong encoding, a code point below its sequence's minimum, rather than accepting
- * it.
- */
-export const UTF8_SEQUENCE_MINIMUM: Readonly<Record<number, number>> = Object.freeze({
-	1: 0x80,
-	2: 0x800,
-	3: 0x10000,
-})
-
-/**
- * Holds the Windows-1252 code point table for the high bytes `0x80`-`0x9F`.
- *
- * @remarks
- * Index `n` maps byte `0x80 + n` to its Unicode code point; an entry Windows-1252 leaves
- * undefined maps to the byte's own value, the C1 control code passthrough the WHATWG encoding
- * standard specifies.
- */
-export const WINDOWS_1252_HIGH: readonly number[] = Object.freeze([
-	0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
-	0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-	0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
-])

@@ -1,11 +1,3 @@
-// === Encoding
-
-/**
- * Names a supported text encoding for decoding non-Unicode MSG strings and
- * MIME part bodies.
- */
-export type MSGEncoding = 'utf-8' | 'utf-16le' | 'windows-1252' | 'latin1'
-
 // === MSGError
 
 /**
@@ -332,12 +324,13 @@ export interface MIMEHeader {
  *
  * @remarks
  * - `headers` — parsed header map keyed by lowercase name
- * - `body` — raw body text (empty for multipart containers)
- * - `parts` — child parts for multipart types
+ * - `body` — a view over the bytes `parseMIMEPart` received after the header block and its
+ *   empty line, for every part, multipart containers included; no byte is rewritten
+ * - `parts` — the multipart children in document order, empty for any other part
  */
 export interface MIMEPart {
 	readonly headers: ReadonlyMap<string, MIMEHeader>
-	readonly body: string
+	readonly body: Uint8Array
 	readonly parts: readonly MIMEPart[]
 }
 
@@ -348,11 +341,14 @@ export interface MIMEPart {
  * - `name` — attachment file name
  * - `mimeType` — MIME content type
  * - `bytes` — raw binary content, whose `length` is the attachment's byte size
+ * - `id` — the `Content-ID` without its angle brackets, or `PidTagAttachContentId`, when the
+ *   source names one
  */
 export interface EmailAttachment {
 	readonly name: string
 	readonly mimeType: string
 	readonly bytes: Uint8Array
+	readonly id?: string
 }
 
 /**
@@ -417,12 +413,13 @@ export type MSGInput = Uint8Array | ArrayBuffer | EmailInput
  * Configures the creation of an {@link MSGInterface}.
  *
  * @remarks
- * - `encoding` — decodes a non-Unicode MSG property string. Default:
- *   `'windows-1252'`. A MIME part body is decoded with the charset its own
- *   `content-type` header names, which this option does not reach.
+ * - `encoding` — the WHATWG Encoding Standard label a non-Unicode (`PT_STRING8`) MSG property
+ *   string decodes in, such as `'windows-1251'`. Default: `'windows-1252'`. A label the host's
+ *   `TextDecoder` refuses throws {@link MSGError} `UNSUPPORTED` at construction. A MIME part body
+ *   decodes in the charset its own `content-type` header names, which this option does not reach.
  */
 export interface MSGOptions {
-	readonly encoding?: MSGEncoding
+	readonly encoding?: string
 }
 
 /**

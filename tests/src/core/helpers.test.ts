@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest'
+import { decodeBase64, decodeUTF16LE } from '@orkestrel/codec'
 import {
 	isMSGFile,
 	MSG_FILE_HEADER,
 	truncateAtNull,
 	readUTF16String,
 	decodeText,
+	supportsEncoding,
+	inferCharset,
+	decodeMIMEBase64,
+	decodeQuotedPrintable,
 	fileTimeToUTCString,
 	toHexLower,
 	readMicrosoftUUID,
 	roundUpToMultiple,
 	computeSectors,
 	compareCFBName,
-	decodeForgivingBase64,
-	encodeLossyUTF8,
-	decodeLossyUTF8,
-	decodeLossyWindows1252,
-	resolveEncoding,
 	detectFormat,
 	parseMIMEHeaders,
 	decodeMIMEEncoding,
@@ -32,128 +32,53 @@ import { readFixture } from '../../setupServer.js'
 // helpers.ts is the root-level exported utility surface for @src/core — the pure
 // leaves `.claude/rules/architecture.md` § Functions and orchestration places there,
 // with no instance state. Each exported helper gets its own describe block covering
-// happy path, edge cases, and error paths.
+// happy path, edge cases, and error paths. `asciiBytes` writes each character as the
+// byte of its code unit, so a `\xNN` escape in its text is the byte 0xNN.
 
-describe('decodeForgivingBase64', () => {
-	it('decodes a canonical padded vector', () => {
-		expect(Array.from(decodeForgivingBase64('aGVsbG8='))).toEqual([104, 101, 108, 108, 111])
-	})
+const HELLO = [104, 101, 108, 108, 111]
+const REPLACEMENT = String.fromCodePoint(0xfffd)
 
-	it('tolerates missing padding', () => {
-		expect(Array.from(decodeForgivingBase64('aGVsbG8'))).toEqual([104, 101, 108, 108, 111])
-	})
+// Each row reads [encoded text, decoded text], both as one byte per character.
+const QUOTED_PRINTABLE_RULES: ReadonlyArray<readonly [string, string]> = [
+	['=41=42', 'AB'],
+	['=e9=c3', '\xe9\xc3'],
+	['=C3=a9', '\xc3\xa9'],
+	['=0D=0A', '\r\n'],
+	['==41', '=A'],
+	['a=\r\nb', 'ab'],
+	['a=\nb', 'ab'],
+	['a= \t\r\nb', 'ab'],
+	['a=\t \nb', 'ab'],
+	['=\r\n', ''],
+	['a \t\r\nb', 'a\r\nb'],
+	['a \nb', 'a\nb'],
+	['a\t\r\nb', 'a\r\nb'],
+	['a \t=\r\nb', 'a \tb'],
+	['a b\tc', 'a b\tc'],
+	['a \r b', 'a \r b'],
+	['a=3Gb', 'a=3Gb'],
+	['a=G3', 'a=G3'],
+	['a=', 'a='],
+	['a=4', 'a=4'],
+	['a= b', 'a= b'],
+	['a= ', 'a= '],
+	['a  ', 'a  '],
+	['a=\rb', 'a=\rb'],
+	['line\r\nnext\r\n', 'line\r\nnext\r\n'],
+	['\x80\xff', '\x80\xff'],
+	['', ''],
+]
 
-	it('ignores embedded whitespace and newlines', () => {
-		expect(Array.from(decodeForgivingBase64('aGVs\n bG8=\t'))).toEqual([104, 101, 108, 108, 111])
-	})
-
-	it('throws MSGError MALFORMED on an invalid character', () => {
-		const thrown = captureError(() => decodeForgivingBase64('!!!!'))
-		expect(isMSGError(thrown)).toBe(true)
-		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
-	})
-})
-
-describe('encodeLossyUTF8 / decodeLossyUTF8', () => {
-	it('round-trips ASCII', () => {
-		expect(decodeLossyUTF8(encodeLossyUTF8('Hello'))).toBe('Hello')
-	})
-
-	it('decodes raw ASCII bytes in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(asciiBytes('Hello'))).toBe('Hello')
-	})
-
-	it('round-trips a 2-byte sequence (e-acute)', () => {
-		expect(decodeLossyUTF8(encodeLossyUTF8('é'))).toBe('é')
-		expect(Array.from(encodeLossyUTF8('é'))).toEqual([0xc3, 0xa9])
-	})
-
-	it('round-trips a 3-byte sequence (Euro sign)', () => {
-		expect(decodeLossyUTF8(encodeLossyUTF8('€'))).toBe('€')
-		expect(Array.from(encodeLossyUTF8('€'))).toEqual([0xe2, 0x82, 0xac])
-	})
-
-	it('round-trips a 4-byte sequence (an emoji via surrogate pair)', () => {
-		expect(decodeLossyUTF8(encodeLossyUTF8('😀'))).toBe('😀')
-		expect(Array.from(encodeLossyUTF8('😀'))).toEqual([0xf0, 0x9f, 0x98, 0x80])
-	})
-
-	it('yields U+FFFD without throwing on invalid bytes in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(new Uint8Array([0xff]))).toBe('\uFFFD')
-	})
-
-	it('yields U+FFFD without throwing on a truncated multibyte sequence in decodeLossyUTF8', () => {
-		// 0xe2 announces a 3-byte sequence but only one continuation byte follows.
-		expect(decodeLossyUTF8(new Uint8Array([0xe2, 0x82]))).toBe('\uFFFD\uFFFD')
-	})
-
-	it('encodes a lone unpaired surrogate as U+FFFD in encodeLossyUTF8', () => {
-		expect(Array.from(encodeLossyUTF8('\ud800'))).toEqual([0xef, 0xbf, 0xbd])
-	})
-
-	it('rejects an overlong 2-byte encoding of NUL as U+FFFD in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0x80]))).toBe('\uFFFD')
-	})
-
-	it('rejects an overlong 2-byte encoding of "<" in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0xbc]))).not.toContain('<')
-		expect(decodeLossyUTF8(new Uint8Array([0xc0, 0xbc]))).toBe('\uFFFD')
-	})
-
-	it('rejects a surrogate code point as U+FFFD in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(new Uint8Array([0xed, 0xa0, 0x80]))).toBe('\uFFFD')
-	})
-
-	it('rejects an out-of-range code point (> U+10FFFF) as U+FFFD in decodeLossyUTF8', () => {
-		expect(decodeLossyUTF8(new Uint8Array([0xf7, 0xbf, 0xbf, 0xbf]))).toBe('\uFFFD')
-	})
-
-	it('round-trips a valid mixed ASCII/multibyte string in decodeLossyUTF8', () => {
-		const text = 'Hello café €100 😀'
-		expect(decodeLossyUTF8(encodeLossyUTF8(text))).toBe(text)
-	})
-})
-
-describe('decodeLossyWindows1252', () => {
-	it('maps 0x80 to the Euro sign', () => {
-		expect(decodeLossyWindows1252(new Uint8Array([0x80]))).toBe('€')
-	})
-
-	it('maps 0x9C to the oe-ligature', () => {
-		expect(decodeLossyWindows1252(new Uint8Array([0x9c]))).toBe('œ')
-	})
-
-	it('leaves plain ASCII unchanged', () => {
-		expect(decodeLossyWindows1252(new Uint8Array([0x41, 0x42]))).toBe('AB')
-	})
-})
-
-describe('resolveEncoding', () => {
-	it('resolves the full label matrix', () => {
-		expect(resolveEncoding('utf-8')).toBe('utf-8')
-		expect(resolveEncoding('UTF8')).toBe('utf-8')
-		expect(resolveEncoding('utf-16')).toBe('utf-16le')
-		expect(resolveEncoding('utf-16le')).toBe('utf-16le')
-		expect(resolveEncoding('windows-1252')).toBe('windows-1252')
-		expect(resolveEncoding('cp1252')).toBe('windows-1252')
-		expect(resolveEncoding('us-ascii')).toBe('latin1')
-		expect(resolveEncoding('ascii')).toBe('latin1')
-		expect(resolveEncoding('iso-8859-1')).toBe('latin1')
-		expect(resolveEncoding('latin1')).toBe('latin1')
-	})
-
-	it('trims and lowercases the label', () => {
-		expect(resolveEncoding(' UTF-8 ')).toBe('utf-8')
-	})
-
-	it('falls back to utf-8 for an unknown label', () => {
-		expect(resolveEncoding('shift-jis')).toBe('utf-8')
-	})
-
-	it('falls back to utf-8 when undefined', () => {
-		expect(resolveEncoding(undefined)).toBe('utf-8')
-	})
-})
+// Each row reads [charset, transfer encoding, body as one byte per character, decoded text].
+const MIME_TEXT_CHARSETS: ReadonlyArray<readonly [string, string, string, string]> = [
+	['iso-8859-1', '8bit', 'Caf\xe9 \x93q\x94', 'Café “q”'],
+	['koi8-r', 'base64', '8NLJ18XU', 'Привет'],
+	['utf-8', '8bit', '\xe2\x82\x41\xc0\x80\xed\xa0\x80', `${REPLACEMENT}A${REPLACEMENT.repeat(5)}`],
+	['shift_jis', '8bit', '\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd', 'こんにちは'],
+	['iso-2022-jp', '7bit', '\x1b$B$3$s$K$A$O\x1b(B', 'こんにちは'],
+	['UTF-8', 'quoted-printable', 'Caf=C3=A9=\r\n!', 'Café!'],
+	['windows-1251', 'binary', '\xcf\xf0\xe8\xe2\xe5\xf2', 'Привет'],
+]
 
 describe('readUTF16String', () => {
 	it('reads a known UTF-16LE vector', () => {
@@ -168,6 +93,34 @@ describe('readUTF16String', () => {
 		expect(readUTF16String(view, 2, 2)).toBe('AB')
 	})
 
+	it('reads inside a view that starts at a non-zero byte offset of its buffer', () => {
+		const backing = new Uint8Array([0x00, 0x00, 0x00, 0x43, 0x00, 0x44, 0x00])
+		expect(readUTF16String(new DataView(backing.buffer, 3, 4), 0, 2)).toBe('CD')
+	})
+
+	it('reads a view over a shared buffer', () => {
+		const shared = new Uint8Array(new SharedArrayBuffer(4))
+		shared.set([0x48, 0x00, 0x69, 0x00])
+		expect(readUTF16String(new DataView(shared.buffer), 0, 2)).toBe('Hi')
+	})
+
+	it('reads an unpaired surrogate as U+FFFD where codec decodeUTF16LE refuses the bytes', () => {
+		const bytes = new Uint8Array([0x41, 0x00, 0x00, 0xd8, 0x42, 0x00, 0x00, 0xdc])
+		expect(readUTF16String(new DataView(bytes.buffer), 0, 4)).toBe(`A${REPLACEMENT}B${REPLACEMENT}`)
+		expect(decodeUTF16LE(bytes)).toBeUndefined()
+	})
+
+	it('keeps a paired surrogate and a leading byte order mark', () => {
+		const bytes = new Uint8Array([0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde])
+		expect(readUTF16String(new DataView(bytes.buffer), 0, 3)).toBe(
+			`${String.fromCodePoint(0xfeff)}${String.fromCodePoint(0x1f600)}`,
+		)
+	})
+
+	it('reads an empty string for a zero count', () => {
+		expect(readUTF16String(new DataView(new ArrayBuffer(2)), 2, 0)).toBe('')
+	})
+
 	it('throws MSGError MALFORMED when the requested range exceeds the view bounds', () => {
 		const bytes = new Uint8Array([0x41, 0x00])
 		const view = new DataView(bytes.buffer)
@@ -175,30 +128,152 @@ describe('readUTF16String', () => {
 		expect(isMSGError(thrown)).toBe(true)
 		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
 	})
+
+	it.each([1.5, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+		'throws MSGError MALFORMED for the count %s',
+		(count) => {
+			const view = new DataView(new ArrayBuffer(8))
+			const thrown = captureError(() => readUTF16String(view, 0, count))
+			expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+			expect(isMSGError(thrown) && thrown.context?.charCount).toBe(count)
+		},
+	)
+
+	it('throws MSGError MALFORMED for a negative offset', () => {
+		const thrown = captureError(() => readUTF16String(new DataView(new ArrayBuffer(8)), -2, 1))
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+	})
 })
 
 describe('decodeText', () => {
-	it('decodes utf-16le', () => {
-		const bytes = new Uint8Array([0x48, 0x00, 0x69, 0x00]) // 'Hi'
-		expect(decodeText(bytes, 'utf-16le')).toBe('Hi')
+	it('decodes utf-16le, stripping a leading byte order mark', () => {
+		expect(decodeText(new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]), 'utf-16le')).toBe('Hi')
 	})
 
-	it('decodes utf-8', () => {
-		expect(decodeText(encodeLossyUTF8('café'), 'utf-8')).toBe('café')
+	it('decodes utf-8 and reads an ill-formed sequence as U+FFFD', () => {
+		expect(decodeText(new TextEncoder().encode('café'), 'utf-8')).toBe('café')
+		expect(decodeText(new Uint8Array([0x41, 0xff]), 'utf-8')).toBe(`A${REPLACEMENT}`)
 	})
 
-	it('decodes latin1', () => {
-		expect(decodeText(new Uint8Array([0x41, 0xe9]), 'latin1')).toBe('Aé')
+	it('decodes the latin1, iso-8859-1, and us-ascii labels as windows-1252', () => {
+		const bytes = new Uint8Array([0x80, 0x93, 0xe9])
+		expect(decodeText(bytes, 'latin1')).toBe('€“é')
+		expect(decodeText(bytes, 'ISO-8859-1')).toBe('€“é')
+		expect(decodeText(bytes, 'us-ascii')).toBe('€“é')
+		expect(decodeText(bytes, 'windows-1252')).toBe('€“é')
 	})
 
-	it('decodes a latin1 C1 byte as its own code point, unlike windows-1252', () => {
-		expect(decodeText(new Uint8Array([0x80, 0xff]), 'latin1')).toBe('\u0080ÿ')
-		expect(decodeText(new Uint8Array([0x80, 0xff]), 'windows-1252')).toBe('€ÿ')
+	it('decodes a label carrying surrounding whitespace and capitals', () => {
+		expect(decodeText(new Uint8Array([0xf0, 0xd2]), ' KOI8-R ')).toBe('Пр')
 	})
 
-	it('decodes windows-1252 (default when encoding is omitted)', () => {
-		expect(decodeText(new Uint8Array([0x80]))).toBe('€')
-		expect(decodeText(new Uint8Array([0x80]), 'windows-1252')).toBe('€')
+	it('returns undefined for a label the host refuses', () => {
+		expect(decodeText(new Uint8Array([0x41]), 'x-unknown')).toBeUndefined()
+		expect(decodeText(new Uint8Array([0x41]), 'iso-2022-kr')).toBeUndefined()
+		expect(decodeText(new Uint8Array([0x41]), '')).toBeUndefined()
+	})
+
+	it('decodes a view over a shared buffer and over a resizable buffer', () => {
+		const shared = new Uint8Array(new SharedArrayBuffer(2))
+		shared.set([0x48, 0x69])
+		const resizable = new Uint8Array(new ArrayBuffer(2, { maxByteLength: 4 }))
+		resizable.set([0x48, 0x69])
+		expect(decodeText(shared, 'utf-8')).toBe('Hi')
+		expect(decodeText(resizable, 'utf-8')).toBe('Hi')
+	})
+
+	it('decodes only the bytes a subarray covers', () => {
+		expect(decodeText(asciiBytes('xHiy').subarray(1, 3), 'windows-1252')).toBe('Hi')
+	})
+})
+
+describe('supportsEncoding', () => {
+	it.each(['utf-8', 'UTF-8', ' utf8 ', 'windows-1251', 'koi8-r', 'shift_jis', 'utf-16le'])(
+		'answers true for %s',
+		(label) => {
+			expect(supportsEncoding(label)).toBe(true)
+		},
+	)
+
+	it.each(['x-unknown', 'iso-2022-kr', 'replacement', '', 'utf-7'])(
+		'answers false for "%s"',
+		(label) => {
+			expect(supportsEncoding(label)).toBe(false)
+		},
+	)
+})
+
+describe('inferCharset', () => {
+	it('answers utf-8 for strict UTF-8, ASCII, and empty bytes', () => {
+		expect(inferCharset(new TextEncoder().encode('Café €'))).toBe('utf-8')
+		expect(inferCharset(asciiBytes('plain'))).toBe('utf-8')
+		expect(inferCharset(new Uint8Array(0))).toBe('utf-8')
+	})
+
+	it('answers windows-1252 for bytes that are not strict UTF-8', () => {
+		expect(inferCharset(asciiBytes('Caf\xe9'))).toBe('windows-1252')
+		expect(inferCharset(new Uint8Array([0xc0, 0x80]))).toBe('windows-1252')
+		expect(inferCharset(new Uint8Array([0xed, 0xa0, 0x80]))).toBe('windows-1252')
+	})
+})
+
+describe('decodeMIMEBase64', () => {
+	it.each(['aGVsbG8=', 'aGVs\r\nbG8=', 'aGVs!bG8=', 'aGVsbG8', 'aGVsbG9='])(
+		'decodes %j to the same bytes',
+		(text) => {
+			expect(Array.from(decodeMIMEBase64(asciiBytes(text)))).toEqual(HELLO)
+		},
+	)
+
+	it.each(['aGVs\r\nbG8=', 'aGVs!bG8=', 'aGVsbG8', 'aGVsbG9='])(
+		'decodes %j where codec decodeBase64 refuses it',
+		(text) => {
+			expect(decodeBase64(text)).toBeUndefined()
+			expect(Array.from(decodeMIMEBase64(asciiBytes(text)))).toEqual(HELLO)
+		},
+	)
+
+	it('stops at the first padding character', () => {
+		expect(Array.from(decodeMIMEBase64(asciiBytes('aGk=aGk=')))).toEqual([104, 105])
+		expect(Array.from(decodeMIMEBase64(asciiBytes('aG=k')))).toEqual([104])
+	})
+
+	it('drops a lone trailing character that carries less than one byte', () => {
+		expect(Array.from(decodeMIMEBase64(asciiBytes('aGVsbG8xA')))).toEqual([...HELLO, 0x31])
+	})
+
+	it('ignores bytes outside ASCII that a windows-1252 reading could mistake', () => {
+		expect(
+			Array.from(decodeMIMEBase64(new Uint8Array([0xff, 0x80, ...asciiBytes('aGk=')]))),
+		).toEqual([104, 105])
+	})
+
+	it('returns empty bytes for empty input and never throws on malformed input', () => {
+		expect(decodeMIMEBase64(new Uint8Array(0))).toEqual(new Uint8Array(0))
+		expect(decodeMIMEBase64(asciiBytes('!!!!'))).toEqual(new Uint8Array(0))
+		expect(decodeMIMEBase64(asciiBytes('A'))).toEqual(new Uint8Array(0))
+		expect(decodeMIMEBase64(asciiBytes('===='))).toEqual(new Uint8Array(0))
+	})
+
+	it('reads back every byte btoa wrote at 76-character lines', () => {
+		const every = Uint8Array.from({ length: 256 }, (_, index) => index)
+		const encoded = btoa(String.fromCharCode(...every))
+			.match(/.{1,76}/g)
+			?.join('\r\n')
+		expect(decodeMIMEBase64(asciiBytes(requireValue(encoded)))).toEqual(every)
+	})
+})
+
+describe('decodeQuotedPrintable', () => {
+	it.each(QUOTED_PRINTABLE_RULES)('decodes %j to %j', (input, expected) => {
+		expect(decodeQuotedPrintable(asciiBytes(input))).toEqual(asciiBytes(expected))
+	})
+
+	it('decodes a long run of spaces before a line end and before text', () => {
+		const run = ' '.repeat(10_000)
+		expect(decodeQuotedPrintable(asciiBytes(`a${run}\r\nb${run}c`))).toEqual(
+			asciiBytes(`a\r\nb${run}c`),
+		)
 	})
 })
 
@@ -415,49 +490,64 @@ describe('parseMIMEHeaders', () => {
 })
 
 describe('decodeMIMEEncoding', () => {
-	it('decodes a base64 body', () => {
-		expect(Array.from(decodeMIMEEncoding('aGVsbG8=', 'base64'))).toEqual([104, 101, 108, 108, 111])
+	it('decodes a base64 body, matching the encoding name case-insensitively', () => {
+		expect(Array.from(decodeMIMEEncoding(asciiBytes('aGVsbG8='), 'base64'))).toEqual(HELLO)
+		expect(Array.from(decodeMIMEEncoding(asciiBytes('aGVs\r\nbG8='), 'BASE64'))).toEqual(HELLO)
 	})
 
-	it('decodes a quoted-printable body with an escaped byte', () => {
-		const decoded = decodeMIMEEncoding('Caf=C3=A9', 'quoted-printable')
-		expect(decodeLossyUTF8(decoded)).toBe('Café')
-	})
-
-	it('unwraps a quoted-printable soft line break (=CRLF)', () => {
-		const decoded = decodeMIMEEncoding('Hello=\r\nWorld', 'quoted-printable')
-		expect(decodeLossyUTF8(decoded)).toBe('HelloWorld')
-	})
-
-	it('treats an unknown encoding as raw text (utf-8 encoded)', () => {
-		expect(Array.from(decodeMIMEEncoding('hi', 'unknown-encoding'))).toEqual(
-			Array.from(encodeLossyUTF8('hi')),
+	it('decodes a quoted-printable body, matching the encoding name case-insensitively', () => {
+		expect(decodeMIMEEncoding(asciiBytes('Caf=C3=A9=\r\n!'), 'Quoted-Printable')).toEqual(
+			asciiBytes('Caf\xc3\xa9!'),
 		)
 	})
 
-	it('preserves a literal "=" when followed by a non-hex nibble (=3G is not consumed as 3)', () => {
-		const decoded = decodeMIMEEncoding('A=3GB', 'quoted-printable')
-		expect(decodeLossyUTF8(decoded)).toBe('A=3GB')
-	})
+	it.each(['7bit', '8bit', 'binary', 'unknown-encoding', ''])(
+		'returns every byte unchanged for the %j encoding',
+		(encoding) => {
+			const every = Uint8Array.from({ length: 256 }, (_, index) => index)
+			expect(decodeMIMEEncoding(every, encoding)).toEqual(every)
+		},
+	)
 
-	it('still decodes a valid escaped byte (=41 -> A)', () => {
-		const decoded = decodeMIMEEncoding('=41', 'quoted-printable')
-		expect(decodeLossyUTF8(decoded)).toBe('A')
+	it('returns a copy for an identity encoding, so a write to the input leaves the result intact', () => {
+		const body = asciiBytes('xbody').subarray(1)
+		const decoded = decodeMIMEEncoding(body, 'binary')
+		body.fill(0)
+		expect(decoded).toEqual(asciiBytes('body'))
+		expect(decoded.buffer).not.toBe(body.buffer)
 	})
 })
 
 describe('decodeMIMEText', () => {
+	it.each(MIME_TEXT_CHARSETS)('decodes a %s %s body', (charset, encoding, body, expected) => {
+		expect(decodeMIMEText(asciiBytes(body), encoding, charset)).toBe(expected)
+	})
+
 	it('decodes a base64 body with the utf-8 charset', () => {
-		const body = Buffer.from(encodeLossyUTF8('café')).toString('base64')
+		const body = asciiBytes(btoa(String.fromCharCode(...new TextEncoder().encode('café'))))
 		expect(decodeMIMEText(body, 'base64', 'utf-8')).toBe('café')
 	})
 
-	it('decodes a base64 body with the iso-8859-1 charset', () => {
-		expect(decodeMIMEText('Y2Fm6Q==', 'base64', 'iso-8859-1')).toBe('café')
+	it('keeps CRLF line ends in a text body', () => {
+		expect(decodeMIMEText(asciiBytes('one\r\ntwo\r\n'), '7bit', 'utf-8')).toBe('one\r\ntwo\r\n')
 	})
 
-	it('returns 7bit/8bit bodies unchanged', () => {
-		expect(decodeMIMEText('plain text', '7bit', 'utf-8')).toBe('plain text')
+	it.each(['x-unknown', 'iso-2022-kr', undefined])(
+		'decodes strict UTF-8 as UTF-8 when the charset is %s',
+		(charset) => {
+			expect(decodeMIMEText(new TextEncoder().encode('Café €'), '8bit', charset)).toBe('Café €')
+		},
+	)
+
+	it.each(['x-unknown', 'iso-2022-kr', undefined])(
+		'decodes bytes that are not strict UTF-8 as windows-1252 when the charset is %s',
+		(charset) => {
+			expect(decodeMIMEText(asciiBytes('Caf\xe9 \x80'), '8bit', charset)).toBe('Café €')
+		},
+	)
+
+	it('returns an empty string for an empty body', () => {
+		expect(decodeMIMEText(new Uint8Array(0), 'base64', 'utf-8')).toBe('')
 	})
 })
 
@@ -492,6 +582,19 @@ describe('decodeMIMEWords', () => {
 
 	it('keeps surrounding spaces for a lone encoded word amid plain text', () => {
 		expect(decodeMIMEWords('plain =?UTF-8?B?4pyT?= plain')).toBe('plain ✓ plain')
+	})
+
+	it('decodes a word in its declared charset', () => {
+		expect(decodeMIMEWords('=?koi8-r?B?8NLJ18XU?=')).toBe('Привет')
+		expect(decodeMIMEWords('=?iso-8859-1?Q?Caf=E9?=')).toBe('Café')
+	})
+
+	it('decodes a word under a refused charset in the inferred charset', () => {
+		expect(decodeMIMEWords('=?x-unknown?Q?Caf=E9?=')).toBe('Café')
+	})
+
+	it('decodes a malformed Base64 word without throwing', () => {
+		expect(decodeMIMEWords('=?UTF-8?B?SGV!sbG8?=')).toBe('Hello')
 	})
 })
 

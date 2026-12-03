@@ -1,6 +1,6 @@
-import type { EmailFormat, MIMEHeader, MSGEncoding } from './types.js'
-import { decodeLatin1 } from '@orkestrel/codec'
-import { attempt } from '@orkestrel/contract'
+import type { EmailFormat, MIMEHeader } from './types.js'
+import { isUTF8 } from '@orkestrel/codec'
+import { attempt, isSafeInteger } from '@orkestrel/contract'
 import { MSGError } from './errors.js'
 import {
 	EML_EXTENSIONS,
@@ -10,8 +10,7 @@ import {
 	MSG_EXTENSIONS,
 	MSG_FILE_HEADER,
 	MSG_MIME_TYPES,
-	UTF8_SEQUENCE_MINIMUM,
-	WINDOWS_1252_HIGH,
+	UTF16LE_DECODER,
 } from './constants.js'
 
 // === MSG Helpers
@@ -31,57 +30,32 @@ export function truncateAtNull(text: string): string {
 }
 
 /**
- * Reads a UTF-16LE string out of a `DataView`, throwing when the requested range exceeds the
- * view's bounds.
+ * Reads a UTF-16LE string out of a `DataView` through the host decoder, throwing when the
+ * requested range is not a whole count of code units inside the view's bounds.
+ *
+ * @remarks
+ * An unpaired surrogate reads U+FFFD, where `decodeUTF16LE` from `@orkestrel/codec` refuses the
+ * bytes, and a leading byte order mark is kept as U+FEFF.
  *
  * @param view - DataView to read from
  * @param offset - Byte offset to start reading
  * @param charCount - Number of UTF-16 code units to read
  * @returns Decoded string
- * @throws {@link MSGError} with code `MALFORMED` when the requested range
- * exceeds the view's bounds
+ * @throws {@link MSGError} with code `MALFORMED` when `charCount` is not a non-negative safe
+ * integer or the requested range exceeds the view's bounds
  */
 export function readUTF16String(view: DataView, offset: number, charCount: number): string {
 	const end = offset + charCount * 2
-	if (offset < 0 || charCount < 0 || end > view.byteLength) {
-		throw new MSGError('MALFORMED', 'UTF-16 string range exceeds view bounds', {
+	if (!isSafeInteger(charCount) || charCount < 0 || offset < 0 || end > view.byteLength) {
+		throw new MSGError('MALFORMED', 'UTF-16 string range is not a whole in-bounds unit count', {
 			offset,
 			charCount,
 			byteLength: view.byteLength,
 		})
 	}
-	const characters = Array.from({ length: Math.ceil(charCount) }, (_, index) =>
-		String.fromCharCode(view.getUint16(offset + index * 2, true)),
-	)
-	return characters.join('')
-}
-
-/**
- * Decodes bytes into a string with a pure-ES decoder, dispatching on the named encoding. Default:
- * `windows-1252`.
- *
- * @remarks
- * Every branch runs a pure-ES decoder — no `TextDecoder` dependency — so this stays usable in the
- * core's DOM/Node-free environment.
- *
- * @param bytes - Binary data
- * @param encoding - Encoding to decode with. Default: `'windows-1252'`
- * @returns Decoded string
- *
- * @example
- * ```ts
- * decodeText(new Uint8Array([0x93, 0x41, 0x94])) // '“A”'
- * ```
- */
-export function decodeText(bytes: Uint8Array, encoding?: MSGEncoding): string {
-	const resolved = encoding ?? 'windows-1252'
-	if (resolved === 'utf-16le') {
-		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-		return readUTF16String(view, 0, Math.floor(bytes.length / 2))
-	}
-	if (resolved === 'utf-8') return decodeLossyUTF8(bytes)
-	if (resolved === 'latin1') return decodeLatin1(bytes)
-	return decodeLossyWindows1252(bytes)
+	// The copy sits on a fresh ArrayBuffer, which every host decoder accepts.
+	const bytes = new Uint8Array(view.buffer, view.byteOffset + offset, charCount * 2).slice()
+	return UTF16LE_DECODER.decode(bytes)
 }
 
 /**
@@ -199,195 +173,160 @@ export function compareCFBName(a: string, b: string): number {
 	return 0
 }
 
-// === Pure-ES Encoding Decoders
+// === Text Codings
 
 /**
- * Decodes a Base64 string into raw bytes without relying on `atob`, ignoring ASCII whitespace and
- * tolerating missing padding.
- *
- * @param text - Base64-encoded string
- * @returns Decoded byte array
- * @throws {@link MSGError} with code `MALFORMED` when the string contains
- * a character outside the Base64 alphabet
- *
- * @example
- * ```ts
- * decodeForgivingBase64('SGVsbG8=') // Uint8Array [72, 101, 108, 108, 111]
- * ```
- */
-export function decodeForgivingBase64(text: string): Uint8Array {
-	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-	const cleaned = text.replace(/[ \t\n\r\f\v]+/g, '').replace(/=+$/, '')
-	const steps: Array<{
-		readonly buffer: number
-		readonly bits: number
-		readonly byte?: number
-	}> = []
-	for (const char of cleaned) {
-		const index = alphabet.indexOf(char)
-		if (index === -1) {
-			throw new MSGError('MALFORMED', `Invalid Base64 character: ${char}`, { char })
-		}
-		const previous = steps.at(-1)
-		const buffer = ((previous?.buffer ?? 0) << 6) | index
-		const bits = (previous?.bits ?? 0) + 6
-		steps.push(
-			bits >= 8
-				? { buffer, bits: bits - 8, byte: (buffer >> (bits - 8)) & 0xff }
-				: { buffer, bits },
-		)
-	}
-	return new Uint8Array(steps.flatMap((step) => (step.byte === undefined ? [] : [step.byte])))
-}
-
-/**
- * Encodes a string into UTF-8 bytes, pairing surrogates and encoding a lone (unpaired) surrogate
- * as U+FFFD.
- *
- * @param text - String to encode
- * @returns UTF-8 byte array
- *
- * @example
- * ```ts
- * encodeLossyUTF8('A') // Uint8Array [65]
- * ```
- */
-export function encodeLossyUTF8(text: string): Uint8Array {
-	return new Uint8Array(
-		Array.from(text).flatMap((character) => {
-			const point = character.codePointAt(0) ?? 0
-			const code = point >= 0xd800 && point <= 0xdfff ? 0xfffd : point
-			if (code < 0x80) return [code]
-			if (code < 0x800) return [0xc0 | (code >> 6), 0x80 | (code & 0x3f)]
-			if (code < 0x10000) {
-				return [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)]
-			}
-			return [
-				0xf0 | (code >> 18),
-				0x80 | ((code >> 12) & 0x3f),
-				0x80 | ((code >> 6) & 0x3f),
-				0x80 | (code & 0x3f),
-			]
-		}),
-	)
-}
-
-/**
- * Decodes UTF-8 bytes into a string WHATWG-style: an invalid byte sequence decodes as U+FFFD
- * rather than throwing.
+ * Decodes bytes as text in the encoding a WHATWG Encoding Standard label names, through the
+ * host's non-fatal `TextDecoder`, answering `undefined` when the host refuses the label.
  *
  * @remarks
- * Rejects an overlong encoding, a surrogate code point (`0xD800`-`0xDFFF`), and a code point
- * beyond `0x10FFFF`. Each invalid sequence yields exactly one U+FFFD, and decoding resumes at the
- * next lead byte.
+ * An ill-formed byte sequence decodes as U+FFFD and a leading byte order mark is stripped, as the
+ * Encoding Standard's decode does. The standard maps `latin1`, `iso-8859-1`, and `us-ascii` to
+ * `windows-1252`, and refuses a replacement label such as `iso-2022-kr`. A view over a
+ * `SharedArrayBuffer` or a resizable `ArrayBuffer` decodes from a copy, because a browser's
+ * decoder refuses such a view.
  *
- * @param bytes - UTF-8 byte array
- * @returns Decoded string
+ * @param bytes - Bytes to decode
+ * @param label - Encoding label, case-insensitive, such as `'utf-8'` or `'koi8-r'`
+ * @returns The decoded text, or `undefined` when the host decodes no text under `label`
  *
  * @example
  * ```ts
- * decodeLossyUTF8(new Uint8Array([65])) // 'A'
- * decodeLossyUTF8(new Uint8Array([0xff])) // '\uFFFD'
+ * decodeText(new Uint8Array([0x93, 0x41, 0x94]), 'windows-1252') // '“A”'
+ * decodeText(new Uint8Array([0x41]), 'x-unknown') // undefined
  * ```
  */
-export function decodeLossyUTF8(bytes: Uint8Array): string {
-	const steps: Array<{ readonly text: string; readonly next: number }> = []
-	while (true) {
-		const index = steps.at(-1)?.next ?? 0
-		if (index >= bytes.length) break
-		const byte = bytes[index]
-		if (byte === undefined) break
-		if (byte < 0x80) {
-			steps.push({ text: String.fromCharCode(byte), next: index + 1 })
-			continue
-		}
-		const length =
-			(byte & 0xe0) === 0xc0 ? 1 : (byte & 0xf0) === 0xe0 ? 2 : (byte & 0xf8) === 0xf0 ? 3 : 0
-		const mask = length === 1 ? 0x1f : length === 2 ? 0x0f : 0x07
-		const point = byte & mask
-		if (length === 0 || index + length >= bytes.length) {
-			steps.push({ text: '\uFFFD', next: index + 1 })
-			continue
-		}
-		const offsets = Array.from({ length }, (_, offset) => offset + 1)
-		const value = offsets.reduce<number | undefined>((previous, offset) => {
-			if (previous === undefined) return undefined
-			const next = bytes[index + offset]
-			if (next === undefined || (next & 0xc0) !== 0x80) return undefined
-			return (previous << 6) | (next & 0x3f)
-		}, point)
-		if (value === undefined) {
-			steps.push({ text: '\uFFFD', next: index + 1 })
-			continue
-		}
-		const minimum = UTF8_SEQUENCE_MINIMUM[length]
-		const invalid =
-			(minimum !== undefined && value < minimum) ||
-			(value >= 0xd800 && value <= 0xdfff) ||
-			value > 0x10ffff
-		const text = invalid ? '\uFFFD' : String.fromCodePoint(value)
-		steps.push({ text, next: index + length + 1 })
-	}
-	return steps.map((step) => step.text).join('')
+export function decodeText(bytes: Uint8Array, label: string): string | undefined {
+	const decoder = attempt(() => new TextDecoder(label))
+	if (!decoder.success) return undefined
+	const view =
+		bytes.buffer instanceof ArrayBuffer && !bytes.buffer.resizable ? bytes : new Uint8Array(bytes)
+	return decoder.value.decode(view)
 }
 
 /**
- * Decodes Windows-1252 bytes into a string, resolving the `0x80`-`0x9F` range through
- * {@link WINDOWS_1252_HIGH} and otherwise matching {@link decodeLatin1} from `@orkestrel/codec`.
+ * Checks whether the host's `TextDecoder` decodes text under an encoding label.
  *
- * @param bytes - Windows-1252 byte array
- * @returns Decoded string
+ * @param label - Encoding label, case-insensitive
+ * @returns True if the host constructs a decoder for `label`; false otherwise, a WHATWG
+ * replacement label such as `'iso-2022-kr'` included
  *
  * @example
  * ```ts
- * decodeLossyWindows1252(new Uint8Array([0x93])) // '“'
+ * supportsEncoding('utf-8') // true
+ * supportsEncoding('x-unknown') // false
  * ```
  */
-export function decodeLossyWindows1252(bytes: Uint8Array): string {
-	return Iterator.from(bytes)
-		.map((byte) => {
-			if (byte >= 0x80 && byte <= 0x9f) {
-				const codePoint = WINDOWS_1252_HIGH[byte - 0x80]
-				if (codePoint === undefined) {
-					throw new MSGError('MALFORMED', 'Windows-1252 mapping is incomplete', { byte })
-				}
-				return String.fromCodePoint(codePoint)
-			}
-			return String.fromCharCode(byte)
-		})
-		.toArray()
-		.join('')
+export function supportsEncoding(label: string): boolean {
+	return attempt(() => new TextDecoder(label)).success
 }
 
 /**
- * Resolves a free-form charset label, as a MIME `charset` parameter carries it, to a supported
- * {@link MSGEncoding}, falling back to {@link FALLBACK_CHARSET}'s encoding for an unrecognized or
- * absent label.
+ * Infers the charset a byte run with no usable label decodes in: `'utf-8'` when the bytes are
+ * strict UTF-8, and {@link FALLBACK_CHARSET} otherwise.
  *
- * @param label - Charset label to resolve (case-insensitive)
- * @returns Resolved encoding
+ * @param bytes - Bytes whose charset no label names
+ * @returns `'utf-8'` or {@link FALLBACK_CHARSET}
  *
  * @example
  * ```ts
- * resolveEncoding('ISO-8859-1') // 'latin1'
- * resolveEncoding(undefined) // 'utf-8'
+ * inferCharset(new Uint8Array([0x43, 0x61, 0x66, 0xc3, 0xa9])) // 'utf-8'
+ * inferCharset(new Uint8Array([0x43, 0x61, 0x66, 0xe9])) // 'windows-1252'
  * ```
  */
-export function resolveEncoding(label: string | undefined): MSGEncoding {
-	const lower = label?.trim().toLowerCase()
-	if (lower === 'utf-8' || lower === 'utf8') return 'utf-8'
-	if (lower === 'utf-16le' || lower === 'utf-16') return 'utf-16le'
-	if (lower === 'windows-1252' || lower === 'cp1252') return 'windows-1252'
-	if (
-		lower === 'us-ascii' ||
-		lower === 'ascii' ||
-		lower === 'iso-8859-1' ||
-		lower === 'iso8859-1' ||
-		lower === 'latin1'
-	) {
-		return 'latin1'
+export function inferCharset(bytes: Uint8Array): string {
+	return isUTF8(bytes) ? 'utf-8' : FALLBACK_CHARSET
+}
+
+/**
+ * Decodes a MIME Base64 body into bytes as RFC 2045 § 6.8 reads it, ignoring every character
+ * outside the Base64 alphabet, and never throws.
+ *
+ * @remarks
+ * The bytes read as `windows-1252` text, one character per byte. Decoding stops at the first `=`,
+ * a lone trailing character carries less than one byte and is dropped, and unused trailing bits
+ * are discarded, so line-wrapped text, missing padding, and a non-zero trailing bit all decode.
+ * `decodeBase64` from `@orkestrel/codec` refuses each of those inputs.
+ *
+ * @param bytes - The encoded body
+ * @returns The decoded bytes
+ *
+ * @example
+ * ```ts
+ * decodeMIMEBase64(new TextEncoder().encode('aGVs\r\nbG8')) // Uint8Array [104, 101, 108, 108, 111]
+ * ```
+ */
+export function decodeMIMEBase64(bytes: Uint8Array): Uint8Array {
+	const text = (decodeText(bytes, 'windows-1252') ?? '').replace(/[^A-Za-z0-9+/=]/g, '')
+	const padding = text.indexOf('=')
+	const data = padding === -1 ? text : text.slice(0, padding)
+	const binary = atob(data.length % 4 === 1 ? data.slice(0, -1) : data)
+	const decoded = new Uint8Array(binary.length)
+	for (let index = 0; index < binary.length; index++) decoded[index] = binary.charCodeAt(index)
+	return decoded
+}
+
+/**
+ * Decodes a quoted-printable body into bytes as RFC 2045 § 6.7 reads it, and never throws.
+ *
+ * @remarks
+ * `=` followed by two hex digits in either case decodes to that byte. `=` followed by optional
+ * spaces or tabs and a line end (CRLF or LF) is a soft line break and is removed. Spaces and tabs
+ * before a line end are deleted. Any other `=`, one at the end of the input included, stays a
+ * literal `=`, and every other byte, each line end included, is kept.
+ *
+ * @param bytes - The encoded body
+ * @returns The decoded bytes
+ *
+ * @example
+ * ```ts
+ * decodeQuotedPrintable(new TextEncoder().encode('Caf=C3=A9=\r\n!')) // the UTF-8 bytes of 'Café!'
+ * ```
+ */
+export function decodeQuotedPrintable(bytes: Uint8Array): Uint8Array {
+	const decoded = new Uint8Array(bytes.length)
+	let written = 0
+	let skip = 0
+	for (let index = 0; index < bytes.length; index++) {
+		if (index < skip) continue
+		const byte = bytes[index] ?? 0
+		const equals = byte === 0x3d
+		if (!equals && byte !== 0x20 && byte !== 0x09) {
+			decoded[written++] = byte
+			continue
+		}
+		const [high = -1, low = -1] = equals
+			? Array.from(bytes.subarray(index + 1, index + 3), (code) =>
+					code >= 0x30 && code <= 0x39
+						? code - 0x30
+						: (code | 0x20) >= 0x61 && (code | 0x20) <= 0x66
+							? (code | 0x20) - 0x57
+							: -1,
+				)
+			: []
+		if (high >= 0 && low >= 0) {
+			decoded[written++] = high * 16 + low
+			skip = index + 3
+			continue
+		}
+		const start = equals ? index + 1 : index
+		const run = bytes.subarray(start).findIndex((code) => code !== 0x20 && code !== 0x09)
+		const end = run === -1 ? bytes.length : start + run
+		const lineEnd = bytes[end] === 0x0a ? 1 : bytes[end] === 0x0d && bytes[end + 1] === 0x0a ? 2 : 0
+		if (lineEnd > 0) {
+			// A soft line break drops its line end; spaces and tabs before a hard one keep it.
+			skip = equals ? end + lineEnd : end
+			continue
+		}
+		if (equals) {
+			decoded[written++] = byte
+			continue
+		}
+		decoded.set(bytes.subarray(index, end), written)
+		written += end - index
+		skip = end
 	}
-	return FALLBACK_CHARSET
+	return decoded.slice(0, written)
 }
 
 // === EmailParser Helpers
@@ -469,50 +408,62 @@ export function parseMIMEHeaders(text: string): ReadonlyMap<string, MIMEHeader> 
 }
 
 /**
- * Decodes a MIME body — `base64`, `quoted-printable`, or passthrough — into raw bytes, throwing
- * on invalid Base64.
+ * Decodes a MIME body's content transfer encoding into bytes: `base64` through
+ * {@link decodeMIMEBase64}, `quoted-printable` through {@link decodeQuotedPrintable}, and a copy
+ * of the body for every other encoding, so the result never aliases the input.
  *
- * @param body - Raw encoded string
- * @param encoding - Encoding type, for example 'base64' or 'quoted-printable'
- * @returns Decoded byte array
- * @throws {@link MSGError} with code `MALFORMED` when `encoding` is `'base64'`
- * and `body` contains an invalid Base64 character
+ * @param body - The body bytes as the part carries them
+ * @param encoding - The `Content-Transfer-Encoding` value, case-insensitive
+ * @returns The decoded bytes
+ *
+ * @example
+ * ```ts
+ * decodeMIMEEncoding(new TextEncoder().encode('aGk='), 'base64') // Uint8Array [104, 105]
+ * ```
  */
-export function decodeMIMEEncoding(body: string, encoding: string): Uint8Array {
-	const enc = encoding.toLowerCase()
-	if (enc === 'base64') return decodeForgivingBase64(body)
-	if (enc === 'quoted-printable') {
-		const unwrapped = body.replace(/=\r?\n/g, '')
-		return new Uint8Array(
-			Array.from(unwrapped.matchAll(/=[0-9A-Fa-f]{2}|[\s\S]/g), (match) =>
-				match[0].length === 3 ? parseInt(match[0].slice(1), 16) : match[0].charCodeAt(0),
-			),
-		)
-	}
-	return encodeLossyUTF8(body)
+export function decodeMIMEEncoding(body: Uint8Array, encoding: string): Uint8Array {
+	const transfer = encoding.toLowerCase()
+	if (transfer === 'base64') return decodeMIMEBase64(body)
+	if (transfer === 'quoted-printable') return decodeQuotedPrintable(body)
+	return body.slice()
 }
 
 /**
- * Decodes a MIME body to text through {@link decodeMIMEEncoding} and {@link resolveEncoding},
- * taking the charset from a free-form label.
+ * Decodes a MIME body to text: undoes its content transfer encoding, then decodes the bytes in
+ * `charset` when the host supports it, and in the charset {@link inferCharset} answers when
+ * `charset` is absent or refused.
  *
- * @param body - Raw encoded string
- * @param encoding - Transfer encoding type
- * @param charset - Character set label, for example 'utf-8'
- * @returns Decoded string
+ * @param body - The body bytes as the part carries them
+ * @param encoding - The `Content-Transfer-Encoding` value, case-insensitive
+ * @param charset - The part's `charset` parameter, or `undefined` when it carries none
+ * @returns The decoded text, with the line endings the body carries
+ *
+ * @example
+ * ```ts
+ * decodeMIMEText(new TextEncoder().encode('Y2Fm6Q=='), 'base64', 'iso-8859-1') // 'café'
+ * ```
  */
-export function decodeMIMEText(body: string, encoding: string, charset: string): string {
-	const enc = encoding.toLowerCase()
-	if (enc !== 'base64' && enc !== 'quoted-printable') {
-		return body // Return directly for 7bit/8bit text
-	}
-	const bytes = decodeMIMEEncoding(body, encoding)
-	return decodeText(bytes, resolveEncoding(charset))
+export function decodeMIMEText(
+	body: Uint8Array,
+	encoding: string,
+	charset: string | undefined,
+): string {
+	const transfer = encoding.toLowerCase()
+	const bytes =
+		transfer === 'base64' || transfer === 'quoted-printable'
+			? decodeMIMEEncoding(body, encoding)
+			: body
+	const declared = charset === undefined ? undefined : decodeText(bytes, charset)
+	return declared ?? decodeText(bytes, inferCharset(bytes)) ?? ''
 }
 
 /**
  * Decodes the RFC 2047 encoded words (`=?charset?B/Q?...?=`) in a header value, reading the
  * Base64 (`B`) and quoted-printable (`Q`) forms alike.
+ *
+ * @remarks
+ * Each word decodes through {@link decodeMIMEText}: in its own charset when the host supports it,
+ * and in the charset {@link inferCharset} answers otherwise.
  *
  * @param text - Header value string potentially containing encoded words
  * @returns Decoded string
@@ -532,15 +483,9 @@ export function decodeMIMEWords(text: string): string {
 	return collapsed.replace(
 		/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g,
 		(_match, charset: string, enc: string, encoded: string) => {
-			const outcome = attempt(() => {
-				const upper = enc.toUpperCase()
-				const bytes =
-					upper === 'B'
-						? decodeMIMEEncoding(encoded, 'base64')
-						: decodeMIMEEncoding(encoded.replace(/_/g, ' '), 'quoted-printable')
-				return decodeText(bytes, resolveEncoding(charset))
-			})
-			return outcome.success ? outcome.value : encoded
+			const base64 = enc.toUpperCase() === 'B'
+			const bytes = new TextEncoder().encode(base64 ? encoded : encoded.replace(/_/g, ' '))
+			return decodeMIMEText(bytes, base64 ? 'base64' : 'quoted-printable', charset)
 		},
 	)
 }
