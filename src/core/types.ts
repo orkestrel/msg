@@ -6,8 +6,8 @@
  * @remarks
  * - `UNSUPPORTED` — the input is not a recognized MSG/EML format
  * - `MALFORMED` — the input claims a recognized format but is structurally invalid
- * - `CYCLE` — a directory or MIME structure references itself, forming a cycle
- * - `RANGE` — a computed offset, length, or index falls outside the valid bounds
+ * - `CYCLE` — a directory structure references itself, or a directory or MIME structure nests past its depth bound
+ * - `RANGE` — a computed offset, length, index, or burn volume falls outside the valid bounds, or the input's buffer is detached
  * - `BURN` — the CFB binary writer could not reconstitute the entry list
  */
 export type MSGErrorCode = 'UNSUPPORTED' | 'MALFORMED' | 'CYCLE' | 'RANGE' | 'BURN'
@@ -365,7 +365,10 @@ export interface MIMEDelimiter {
  * @remarks
  * - `name` — attachment file name
  * - `mimeType` — MIME content type
- * - `bytes` — raw binary content, whose `length` is the attachment's byte size
+ * - `bytes` — raw binary content, whose `length` is the attachment's byte size; `extractMessage`
+ *   and `MSG` give each attachment a `Uint8Array` that fills its own `ArrayBuffer`, which no
+ *   other attachment and no input shares, and `extractMessageFromMSG` passes on the bytes its
+ *   source's `attachment` call returns
  * - `id` — the `Content-ID` without its comments, angle brackets, and surrounding whitespace, or
  *   `PidTagAttachContentId` without its angle brackets and surrounding whitespace, when the source
  *   names one
@@ -425,6 +428,10 @@ export interface EmailMessage {
  * - `messages` — extracted messages, the file's root message first, then, depth-first in document
  *   order, each message a part `MIME_ENCLOSED_TYPES` lists encloses for `.eml` input, and each
  *   message an attachment embeds (`PidTagAttachMethod` `afEmbeddedMessage`) for `.msg` input
+ *
+ * Each attachment owns its bytes, so the attachment bytes of a chain are bounded by a multiple of
+ * the input's byte length: an `.eml` chain nested `n` levels holds at most `n + 1` times that
+ * length, and an `.msg` construction refuses a burn volume past `MSG_MAX_BURN_FACTOR` times it.
  */
 export interface EmailChain {
 	readonly format: EmailFormat
@@ -479,6 +486,10 @@ export interface MSGOptions {
  * - `fields` — MSG field data, or `undefined` when the parsed format is `'eml'`
  * - `attachment` — read attachment binary content by index
  * - `burn` — rebuild the parsed MSG as a standalone CFB/.msg binary
+ *
+ * `attachment` and `burn` read stream bytes from the input when called, so an overwrite of the
+ * input after construction changes what they return, and a detached input is refused with
+ * `RANGE`; `chain` holds its own bytes.
  */
 export interface MSGInterface {
 	readonly options: MSGOptions
@@ -505,7 +516,8 @@ export interface MSGInterface {
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
-	 * and for every index when the parsed format is `'eml'`
+	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
+	 * detached or no longer holds the bytes the instance was built over
 	 */
 	attachment(index: number): MSGAttachment
 
@@ -515,7 +527,8 @@ export interface MSGInterface {
 	 *
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure — `.eml` input, or a
-	 * missing root entry — cannot be reconstituted
+	 * missing root entry — cannot be reconstituted, and with code `RANGE` when the input's buffer
+	 * is detached or no longer holds the bytes the instance was built over
 	 */
 	burn(): Uint8Array
 }

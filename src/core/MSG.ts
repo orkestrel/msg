@@ -24,6 +24,7 @@ import type {
 	MSGBurnerEntry,
 } from './types.js'
 import {
+	attempt,
 	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
@@ -150,9 +151,18 @@ export class MSG implements MSGInterface {
 	 * host's `TextDecoder` refuses, with code `UNSUPPORTED`, `MALFORMED`, `CYCLE`, or `RANGE`
 	 * when the input cannot be parsed, and with code `RANGE` when the standalone burns of its
 	 * embedded messages and storages would write more than {@link MSG_MAX_BURN_FACTOR} times the
-	 * input's byte length
+	 * input's byte length, or when the input's buffer is detached
 	 */
 	constructor(input: MSGInput, options?: MSGOptions) {
+		const buffer = isArrayBuffer(input)
+			? input
+			: isUint8Array(input)
+				? input.buffer
+				: input.bytes.buffer
+		// a zero-length view over any live buffer constructs; only a detached buffer refuses it
+		if (!attempt(() => new DataView(buffer, 0, 0)).success) {
+			throw new MSGError('RANGE', 'the input buffer is detached; pass bytes whose buffer is intact')
+		}
 		const encoding = options?.encoding
 		if (encoding !== undefined && !supportsEncoding(encoding)) {
 			throw new MSGError(
@@ -268,9 +278,11 @@ export class MSG implements MSGInterface {
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
-	 * and for every index when the parsed format is `'eml'`
+	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
+	 * detached or no longer holds the bytes the instance was built over
 	 */
 	attachment(index: number): MSGAttachment {
+		this.#assertIntact()
 		return this.#readAttachment(
 			this.#fields?.attachments ?? [],
 			index,
@@ -283,7 +295,8 @@ export class MSG implements MSGInterface {
 	 *
 	 * @returns Complete CFB byte stream
 	 * @throws {@link MSGError} with code `BURN` when the parsed structure
-	 * cannot be reconstituted
+	 * cannot be reconstituted, and with code `RANGE` when the input's buffer is detached or no
+	 * longer holds the bytes the instance was built over
 	 */
 	burn(): Uint8Array {
 		if (this.#chain.format !== 'msg' || this.#fields === undefined) {
@@ -297,7 +310,21 @@ export class MSG implements MSGInterface {
 			throw new MSGError('BURN', 'Unable to burn MSG file without a root entry')
 		}
 
+		this.#assertIntact()
 		return this.#burnFolder(root, false, undefined)
+	}
+
+	// `attachment` and `burn` read the input's stream bytes when called; a detached or shrunk
+	// buffer reads as a view whose span is gone, which a raw read would surface as a TypeError
+	#assertIntact(): void {
+		const span = attempt(() => this.#view.byteLength)
+		if (!span.success || span.value !== this.#byteLength) {
+			throw new MSGError(
+				'RANGE',
+				`the input buffer no longer holds the ${this.#byteLength} bytes the instance was built over; keep the buffer intact while the instance is read`,
+				{ bytes: this.#byteLength },
+			)
+		}
 	}
 
 	// === Messages

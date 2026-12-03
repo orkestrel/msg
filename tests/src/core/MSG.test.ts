@@ -1276,3 +1276,121 @@ describe('MSG — non-CFB / malformed input throws typed MSGError', () => {
 		expect(isMSGError(thrown)).toBe(true)
 	})
 })
+
+// === detached input and attachment ownership
+
+// a transfer moves the buffer to a clone, so the input's own buffer is detached afterwards
+describe('MSG — a detached input buffer is refused with RANGE', () => {
+	it.each(['a .msg input', 'an .eml input'])(
+		'refuses a transferred %s at construction',
+		(title) => {
+			const eml = title === 'an .eml input'
+			const bytes = eml
+				? buildEml([['Subject', 'Detached']], 'Body')
+				: readFixture('attachmentFiles.msg')
+			structuredClone(bytes.buffer, { transfer: [bytes.buffer] })
+			const thrown = captureError(() => new MSG(eml ? { bytes, name: 'message.eml' } : bytes))
+
+			expect(isMSGError(thrown) ? thrown.code : thrown).toBe('RANGE')
+		},
+	)
+
+	it('refuses a transferred ArrayBuffer input at construction', () => {
+		const buffer = toArrayBuffer(readFixture('test.msg'))
+		structuredClone(buffer, { transfer: [buffer] })
+		const thrown = captureError(() => new MSG(buffer))
+
+		expect(isMSGError(thrown) ? thrown.code : thrown).toBe('RANGE')
+	})
+
+	it('refuses attachment(0) and burn() after the input buffer is transferred', () => {
+		const bytes = readFixture('attachmentFiles.msg')
+		const msg = new MSG(bytes)
+		structuredClone(bytes.buffer, { transfer: [bytes.buffer] })
+		const attached = captureError(() => msg.attachment(0))
+		const burned = captureError(() => msg.burn())
+
+		expect([attached, burned].map((thrown) => isMSGError(thrown) && thrown.code)).toEqual([
+			'RANGE',
+			'RANGE',
+		])
+	})
+
+	it('keeps chain readable after the input buffer is transferred', () => {
+		const bytes = readFixture('attachmentFiles.msg')
+		const msg = new MSG(bytes)
+		const count = msg.chain.messages[0]?.attachments.length
+		structuredClone(bytes.buffer, { transfer: [bytes.buffer] })
+
+		expect(count).toBeGreaterThan(0)
+		expect(msg.chain.messages[0]?.attachments).toHaveLength(count ?? -1)
+	})
+})
+
+describe('MSG — each attachment owns its buffer', () => {
+	const enclosed = 'From: inner@example.test\r\nSubject: Inner\r\n\r\ninner text'
+
+	it.each(['an .eml chain', 'attachmentFiles.msg', 'msgInMsg.msg'])(
+		'gives %s attachments byteOffset 0, a full buffer, and no shared buffer',
+		(title) => {
+			const eml = title === 'an .eml chain'
+			const bytes = eml
+				? buildEml(
+						[['Content-Type', 'multipart/mixed; boundary="ZZ"']],
+						`--ZZ\r\nContent-Type: text/plain\r\n\r\nouter\r\n--ZZ\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="a.bin"\r\n\r\nabc\r\n--ZZ\r\nContent-Type: message/rfc822\r\n\r\n${enclosed}\r\n--ZZ--`,
+					)
+				: readFixture(title)
+			const msg = new MSG(eml ? { bytes, name: 'message.eml' } : bytes)
+			const attachments = msg.chain.messages.flatMap((message) => message.attachments)
+			const buffers = [...attachments.map((attachment) => attachment.bytes.buffer), bytes.buffer]
+
+			expect(attachments.length).toBeGreaterThan(0)
+			expect(attachments.map((attachment) => attachment.bytes.byteOffset)).toEqual(
+				attachments.map(() => 0),
+			)
+			expect(attachments.map((attachment) => attachment.bytes.byteLength)).toEqual(
+				attachments.map((attachment) => attachment.bytes.buffer.byteLength),
+			)
+			expect(new Set(buffers).size).toBe(buffers.length)
+		},
+	)
+
+	it('keeps an .msg chain unchanged after an overwrite of the input, while attachment(0) reads the overwrite', () => {
+		const payload = new Uint8Array(128).fill(0x5a)
+		const bytes = buildMessageFile({
+			attachments: [{ streams: [[PROPERTY_TAGS.attachData, payload]] }],
+		})
+		const msg = new MSG(bytes)
+		const before = Array.from(msg.chain.messages[0]?.attachments[0]?.bytes ?? [])
+		const offset = bytes.findIndex((_, index) =>
+			payload.every((value, at) => bytes[index + at] === value),
+		)
+		bytes.fill(0xa5, offset, offset + payload.length)
+
+		expect(offset).toBeGreaterThan(0)
+		expect(before).toEqual(Array.from(payload))
+		expect(Array.from(msg.chain.messages[0]?.attachments[0]?.bytes ?? [])).toEqual(before)
+		expect(Array.from(msg.attachment(0).bytes)).toEqual(Array.from({ length: 128 }, () => 0xa5))
+	})
+})
+
+describe('MSG — attachment bytes of an .eml chain nested n levels', () => {
+	it.each([2, 4, 8])(
+		'holds at most n + 1 times the input and more than n times the innermost message at n = %i',
+		(depth) => {
+			const innermost = `Subject: Leaf\r\n\r\n${'x'.repeat(2048)}`
+			const message = Array.from({ length: depth }).reduce<string>(
+				(inner, _, level) =>
+					`Content-Type: multipart/mixed; boundary="b${level}"\r\n\r\n--b${level}\r\nContent-Type: message/rfc822\r\n\r\n${inner}\r\n--b${level}--`,
+				innermost,
+			)
+			const bytes = asciiBytes(message)
+			const total = new MSG({ bytes, name: 'message.eml' }).chain.messages
+				.flatMap((entry) => entry.attachments)
+				.reduce((sum, attachment) => sum + attachment.bytes.byteLength, 0)
+
+			expect(total).toBeLessThanOrEqual((depth + 1) * bytes.byteLength)
+			expect(total).toBeGreaterThan(depth * innermost.length)
+		},
+	)
+})
