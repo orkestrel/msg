@@ -261,7 +261,10 @@ None recorded.
   - 1935aa2 renames the test helper `locateLink` to `locateFATEntry`: `@orkestrel/markdown` owns that surface name, and `test:policy` refused it since ef30ae4.
   - `ug-24` dispatched (`tmp/units/ug-24-brief.md`, `opus`, objective lane) on 03cdfa3.
   - Process: the gates the Orchestrator ran on ef30ae4 and a1cbceb omitted `test:policy`, so the helper name reached two commits. A `uwus` mutation arm peaked at 12,969 MiB on the 16 GiB host just before the container restart.
-- Next action: rule Q20 to Q24; extend `uh-html` and fold the Q24 ruling; accept `ug-24`; then `up-24`, one review, the gates, and the release chain for 0.0.24.
+  - Q20 to Q24 ruled (`/home/user/html/tmp/units/q20-fable-report.md`, Claude Fable 5.2, with the Orchestrator's rulings at its end). `uh-html` continues under brief 2 (`/home/user/html/tmp/units/uh-html-brief-2.md`). Q24 arm (a): `#nameSibling` keeps no set for a link past the directory, which the walk skips; unit `uq-24` (`tmp/units/uq-24-brief.md`, `opus`, objective lane) on ffc3dc8. `ug-24` received the Q22 bench bounds and the Q24 change as an addendum.
+  - Ruling, 2026-12-04, at the user's direction on speed: every brief passed `--solo` on each test, build, and probe, where `.agents/skills/orkestrel-parallel/SKILL.md` § Bound the host reserves it for a timing, so the three units queued behind each other and no owned-file check ran beside a ticket. Each unit received an amendment: `--solo` for timings alone; claims and mutations on one test file with `-t`; each limit fixture built once on disk and rehearsed once at full scale; a growth ladder stopped at its first superlinear step; non-gating commands chained into one ticket; each reading recorded with its tree digest and never rerun on unchanged inputs. The Orchestrator runs the owned-file checks and the touched test files at each fold, and the tree-wide gates once per release candidate, not per fold.
+  - Process: the Orchestrator ran one read with a `/dev/stdout` redirect and an unbounded `find /`, and stopped it.
+- Next action: fold `uq-24`, then `ug-24`, with scoped checks each; review `uh-html` and release html 0.0.23 on the user's code; `up-24`; one review over the combined msg diff while html releases; the tree-wide gates once; the release chain for 0.0.24.
 
 ## Sequence
 
