@@ -740,7 +740,7 @@ export const HTML_MAX_LENGTH = 4_194_304
  *
  * @remarks
  * Every element, comment, and doctype opens with one `<`, so the count bounds the containers
- * `@orkestrel/html` 0.0.22 holds per pass. The figure is a fixed fallback: `@orkestrel/html`
- * 0.0.22 read more than 4 times the time for 4 times this count.
+ * `@orkestrel/html` holds per pass. The figure is a fixed fallback: `@orkestrel/html` 0.0.22 read
+ * more than 4 times the time for 4 times this count.
  */
 export const HTML_MAX_OPENERS = 262_144
