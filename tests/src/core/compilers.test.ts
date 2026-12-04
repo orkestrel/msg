@@ -1,6 +1,12 @@
 import type { EmailAttachment, EmailMessage } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { renderMessageHTML, renderMessageText } from '@src/core'
+import {
+	HTML_MAX_LENGTH,
+	HTML_MAX_OPENERS,
+	isMSGError,
+	renderMessageHTML,
+	renderMessageText,
+} from '@src/core'
 import { captureError, createRecorder } from '@orkestrel/test'
 import { parseDocument } from '@orkestrel/html'
 
@@ -134,6 +140,46 @@ describe('renderMessageHTML', () => {
 	it('renders an empty string for a message with no body', () => {
 		expect(renderMessageHTML(EMPTY_MESSAGE)).toBe('')
 	})
+
+	it('renders a body holding HTML_MAX_OPENERS openers without throwing', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS)
+
+		expect(() => renderMessageHTML({ ...EMPTY_MESSAGE, html })).not.toThrow()
+	})
+
+	it('throws MSGError RANGE for a body holding one opener past HTML_MAX_OPENERS', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS + 1)
+		const thrown = captureError(() => renderMessageHTML({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('renders an HTML body of HTML_MAX_LENGTH code units without throwing', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH)
+
+		expect(() => renderMessageHTML({ ...EMPTY_MESSAGE, html })).not.toThrow()
+	})
+
+	it('throws MSGError RANGE for an HTML body one code unit past HTML_MAX_LENGTH', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => renderMessageHTML({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('throws MSGError RANGE for a text body one code unit past HTML_MAX_LENGTH', () => {
+		const text = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => renderMessageHTML({ ...EMPTY_MESSAGE, text }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('throws MSGError RANGE for a paragraph around 110000000 ampersands', () => {
+		const html = `<p>${'&'.repeat(110_000_000)}</p>`
+		const thrown = captureError(() => renderMessageHTML({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
 })
 
 describe('renderMessageText', () => {
@@ -158,5 +204,38 @@ describe('renderMessageText', () => {
 
 	it('returns an empty string for a message with no body', () => {
 		expect(renderMessageText(EMPTY_MESSAGE)).toBe('')
+	})
+
+	it('reads a body holding HTML_MAX_OPENERS openers without throwing', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS)
+
+		expect(() => renderMessageText({ ...EMPTY_MESSAGE, html })).not.toThrow()
+	})
+
+	it('throws MSGError RANGE for a body holding one opener past HTML_MAX_OPENERS', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS + 1)
+		const thrown = captureError(() => renderMessageText({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('reads an HTML body of HTML_MAX_LENGTH code units without throwing', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH)
+
+		expect(() => renderMessageText({ ...EMPTY_MESSAGE, html })).not.toThrow()
+	})
+
+	it('throws MSGError RANGE for an HTML body one code unit past HTML_MAX_LENGTH', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => renderMessageText({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('throws MSGError RANGE for a text body one code unit past HTML_MAX_LENGTH', () => {
+		const text = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => renderMessageText({ ...EMPTY_MESSAGE, text }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
 	})
 })

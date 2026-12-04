@@ -719,3 +719,25 @@ export const EML_MAX_BYTES = HOST_MAX_STRING_LENGTH
  * each of them under the host's collection and array limits.
  */
 export const MIME_MAX_HEADER_BYTES = 16_777_216
+
+// === HTML Projection
+
+/**
+ * Caps the UTF-16 code units of the body `messageToHTML` hands to `@orkestrel/html` (4194304).
+ *
+ * @remarks
+ * The `html` body, or the `text` body when the `html` body is empty, past this length is refused
+ * with code `RANGE` before `@orkestrel/html` runs. The figure is the largest length at which the
+ * regexp paths of `@orkestrel/html` 0.0.22 read within the linear bar of a quarter-size step.
+ */
+export const HTML_MAX_LENGTH = 4_194_304
+
+/**
+ * Caps the `<` characters of the `html` body `messageToHTML` hands to `@orkestrel/html` (262144).
+ *
+ * @remarks
+ * Every element, comment, and doctype opens with one `<`, so the count bounds the containers
+ * `@orkestrel/html` 0.0.22 holds per pass. The figure is the largest count at which that release
+ * reads within the linear bar of a quarter-size step.
+ */
+export const HTML_MAX_OPENERS = 262_144

@@ -17,6 +17,8 @@ import {
 	FALLBACK_CHARSET,
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
+	HTML_MAX_LENGTH,
+	HTML_MAX_OPENERS,
 	MIME_BASE64_VALUES,
 	MIME_EXTENSIONS,
 	MIME_PARAMETER_HEADERS,
@@ -1432,6 +1434,9 @@ export function inferExtension(mimeType?: string, fileName?: string): string {
  *
  * @param message - The message whose body to project
  * @returns The body's document, which the caller owns
+ * @throws {@link MSGError} with code `RANGE` when the projected body, the `html` body or else the
+ * `text` body, holds more than {@link HTML_MAX_LENGTH} code units, or the `html` body holds more
+ * than {@link HTML_MAX_OPENERS} `<` characters, before `@orkestrel/html` runs
  *
  * @example
  * ```ts
@@ -1440,7 +1445,28 @@ export function inferExtension(mimeType?: string, fileName?: string): string {
  * ```
  */
 export function messageToHTML(message: EmailMessage): HTMLDocument {
-	if (message.html !== '') return parseDocument(message.html)
+	const body = message.html === '' ? message.text : message.html
+	if (body.length > HTML_MAX_LENGTH) {
+		throw new MSGError('RANGE', 'Message body exceeds the longest body the HTML projection reads', {
+			length: body.length,
+			max: HTML_MAX_LENGTH,
+		})
+	}
+	if (message.html !== '') {
+		if (body.length > HTML_MAX_OPENERS) {
+			let openers = 0
+			for (let index = 0; index < body.length; index++) {
+				if (body.charCodeAt(index) === 0x3c) openers++
+				if (openers > HTML_MAX_OPENERS) {
+					throw new MSGError('RANGE', 'HTML body holds more openers than the projection reads', {
+						openers,
+						max: HTML_MAX_OPENERS,
+					})
+				}
+			}
+		}
+		return parseDocument(message.html)
+	}
 	if (message.text === '') return { category: 'document', children: [] }
 	return {
 		category: 'document',

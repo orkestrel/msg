@@ -155,6 +155,8 @@ The CFB layout offsets and sizes, the MSG/EML sniffing tables, the MAPI field na
 | `HOST_MAX_UTF16_BYTES`              | const | `268435456`                                                  | Holds the byte length from which the host's UTF-16 decoder refuses its input (268435456 bytes, 134217728 code units), a host limit under `HOST_MAX_STRING_LENGTH`.                                                                                            |
 | `EML_MAX_BYTES`                     | const | `536870888`                                                  | Caps the byte length `parseMIMEPart` accepts at `HOST_MAX_STRING_LENGTH` (536870888).                                                                                                                                                                         |
 | `MIME_MAX_HEADER_BYTES`             | const | `16777216`                                                   | Caps the byte length of a part's header block `parseMIMEPart` accepts, the bytes before the part's first empty line (16777216).                                                                                                                               |
+| `HTML_MAX_LENGTH`                   | const | `4194304`                                                    | Caps the UTF-16 code units of the body `messageToHTML` hands to `@orkestrel/html` (4194304).                                                                                                                                                                  |
+| `HTML_MAX_OPENERS`                  | const | `262144`                                                     | Caps the `<` characters of the `html` body `messageToHTML` hands to `@orkestrel/html` (262144).                                                                                                                                                               |
 
 ### Errors
 
@@ -518,12 +520,14 @@ One HTML floor serves this package, and `@orkestrel/html` owns it: the parser, t
 
 **`renderMessageHTML` sanitizes, unconditionally.** It takes the message and an optional `EmailSourceHandler`, and no sanitize option, so no call shape emits unsanitized HTML. Its pipeline runs in this order:
 
-1. `messageToHTML(message)` projects the body and judges nothing: it parses the `html` body when it is non-empty, else holds the `text` body in one `pre` element as one text node, else answers an empty document. The renderer encodes the `pre` text and writes each carriage return as `&#13;`, so a parse of the output reads every line ending back as the message carries it.
+1. `messageToHTML(message)` projects the body and judges no URL and drops no node: after the body bounds in the following paragraph, it parses the `html` body when it is non-empty, else holds the `text` body in one `pre` element as one text node, else answers an empty document. The renderer encodes the `pre` text and writes each carriage return as `&#13;`, so a parse of the output reads every line ending back as the message carries it.
 2. `scanContentIds(document)` reads the `src` of each `img` through `parseContentId`, so each id compares exactly against `EmailAttachment.id`.
 3. The handler takes one call for each referenced id that an attachment's `id` matches, the first such attachment winning. An attachment the body does not reference takes no call.
 4. `rewriteImageSources(document, sources)` removes every `src` from every element and gives one back only to an `img` whose `cid:` id has a URL the handler answered. An image the message loads from elsewhere, a tracking pixel included, loses its `src` here, so this door loads no remote image.
 5. `new HTML(document).sanitize({ attributes: [...SAFE_ATTRIBUTES, 'src'], schemes: [...SAFE_URL_SCHEMES, 'blob'] })` judges every element and attribute that remains, the handler's URLs included.
 6. `renderHTML(document)` writes the result.
+
+**The body bounds.** `messageToHTML`, and through it `renderMessageHTML` and `renderMessageText`, refuse a body with `MSGError` code `RANGE` before `@orkestrel/html` runs when the projected body, the `html` body or else the `text` body, holds more than `HTML_MAX_LENGTH` code units, or the `html` body holds more than `HTML_MAX_OPENERS` `<` characters. The `text` field of a refused message stays readable. A body under both bounds renders as it does without them.
 
 **The source handler.** An `EmailSourceHandler` receives the attachment a referenced id names and answers the URL its images read, or `undefined` to leave them without a source. The door calls it before the floor runs, so the floor still judges its answer: an `http`, `https`, `mailto`, `tel`, or `blob` URL survives, as does a relative one, and any other scheme, `data:` and `javascript:` among them, leaves the image without `src`. An error the handler throws reaches the caller unchanged. Without a handler, no image keeps a `src`, and each keeps its `alt` text.
 

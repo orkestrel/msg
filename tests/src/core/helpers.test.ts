@@ -27,6 +27,8 @@ import {
 	decodeText,
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
+	HTML_MAX_LENGTH,
+	HTML_MAX_OPENERS,
 	supportsEncoding,
 	inferCharset,
 	decodeMIMEBase64,
@@ -1638,6 +1640,65 @@ describe('messageToHTML', () => {
 
 	it('returns an empty document for a message with no body', () => {
 		expect(messageToHTML(EMPTY_MESSAGE)).toStrictEqual({ category: 'document', children: [] })
+	})
+
+	it('returns a document for an HTML body holding HTML_MAX_OPENERS openers', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS)
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, html }).category).toBe('document')
+	})
+
+	it('throws MSGError RANGE for an HTML body holding one opener past HTML_MAX_OPENERS', () => {
+		const html = '<'.repeat(HTML_MAX_OPENERS + 1)
+		const thrown = captureError(() => messageToHTML({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toStrictEqual({
+			openers: HTML_MAX_OPENERS + 1,
+			max: HTML_MAX_OPENERS,
+		})
+	})
+
+	it('returns a document for an HTML body of HTML_MAX_LENGTH code units', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH)
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, html }).category).toBe('document')
+	})
+
+	it('throws MSGError RANGE for an HTML body one code unit past HTML_MAX_LENGTH', () => {
+		const html = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => messageToHTML({ ...EMPTY_MESSAGE, html }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toStrictEqual({
+			length: HTML_MAX_LENGTH + 1,
+			max: HTML_MAX_LENGTH,
+		})
+	})
+
+	it('returns a document for a text body of HTML_MAX_LENGTH code units', () => {
+		const text = ' '.repeat(HTML_MAX_LENGTH)
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, text }).children).toHaveLength(1)
+	})
+
+	it('throws MSGError RANGE for a text body one code unit past HTML_MAX_LENGTH', () => {
+		const text = ' '.repeat(HTML_MAX_LENGTH + 1)
+		const thrown = captureError(() => messageToHTML({ ...EMPTY_MESSAGE, text }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+	})
+
+	it('counts no opener in a text body', () => {
+		const text = '<'.repeat(HTML_MAX_OPENERS + 1)
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, text }).children).toHaveLength(1)
+	})
+
+	it('reads the HTML body alone when it is non-empty beside an oversized text body', () => {
+		const text = ' '.repeat(HTML_MAX_LENGTH + 1)
+
+		expect(messageToHTML({ ...EMPTY_MESSAGE, html: '<p>Hi</p>', text }).children).toHaveLength(1)
 	})
 })
 
