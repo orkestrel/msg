@@ -52,7 +52,7 @@ if (isSuccess(result)) {
 
 `createMSG` is synchronous and returns a `Result<MSGInterface, MSGError>`;
 every parse failure surfaces as a `Failure<MSGError>` rather than a throw
-(an unexpected non-`MSGError` error still propagates). Format is inferred
+(a host's allocation failure under memory pressure still propagates). Format is inferred
 from the `name` / `mime` hints when supplied. When they are absent, raw
 `Uint8Array`/`ArrayBuffer` input is always parsed as `.msg`; an `EmailInput`
 whose hints name no format is sniffed for the CFB magic header, parsed as

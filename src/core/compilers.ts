@@ -21,6 +21,8 @@ import { messageToHTML, rewriteImageSources, scanContentIds } from './helpers.js
  * @param message - The message whose body to render
  * @param source - Resolves a referenced attachment to the URL its images read
  * @returns Sanitized canonical HTML, or `''` for a message with no body
+ * @throws {@link MSGError} with code `RANGE` when an `img` `src` names a `cid:` id whose
+ * percent-decoded bytes are strict UTF-8 and number more than `HOST_MAX_STRING_LENGTH`
  *
  * @example
  * ```ts

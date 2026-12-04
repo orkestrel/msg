@@ -10,7 +10,7 @@ import { isMSGError } from './errors.js'
 /**
  * Creates an {@link MSGInterface} for raw `.eml` or `.msg` input and returns it inside a
  * {@link Result}: every parse failure surfaces as a `Failure` carrying the {@link MSGError}
- * instead of throwing, and an unexpected non-`MSGError` error still propagates.
+ * instead of throwing, and a host's allocation failure under memory pressure still propagates.
  *
  * @remarks
  * This and `new MSG()` are two entry points, not one wrapping the other. `new MSG()` parses

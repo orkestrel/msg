@@ -22,6 +22,7 @@ import {
 	MSG_MAX_HIERARCHY_DEPTH,
 	MSG_SECTOR_SIZE,
 	MIME_MAX_DEPTH,
+	HOST_MAX_STRING_LENGTH,
 	createMSG,
 } from '@src/core'
 import { attempt } from '@orkestrel/contract'
@@ -51,6 +52,7 @@ import {
 	embedPropertyStream,
 	encodeFileTimeValue,
 	encodeFixedValue,
+	encodeMicrosoftUUID,
 	encodeNameString,
 	encodeUnicodeValue,
 	moveStreamTail,
@@ -360,6 +362,73 @@ describe('MSG — embedded messages', () => {
 			new MSG(bytes).chain.messages[0]?.attachments.map((attachment) => attachment.name),
 		).toEqual([name])
 	})
+
+	it('refuses attachment() with RANGE when the embedded subject with .msg appended passes HOST_MAX_STRING_LENGTH, and leaves it out of the chain', () => {
+		const msg = new MSG(
+			buildMessageFile({
+				attachments: [
+					embedMessage({
+						streams: [
+							[PROPERTY_TAGS.subjectString8, new Uint8Array(HOST_MAX_STRING_LENGTH - 3).fill(0x61)],
+						],
+					}),
+				],
+			}),
+		)
+		const thrown = captureError(() => msg.attachment(0))
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ index: 0, length: HOST_MAX_STRING_LENGTH + 1, max: HOST_MAX_STRING_LENGTH },
+		])
+		expect(msg.chain.messages[0]?.attachments).toEqual([])
+	}, 60_000)
+
+	it('refuses attachment() with RANGE when the display name with .msg appended passes HOST_MAX_STRING_LENGTH', () => {
+		const msg = new MSG(
+			buildMessageFile({
+				attachments: [
+					embedMessage({}, [
+						[
+							PROPERTY_TAGS.displayNameString8,
+							new Uint8Array(HOST_MAX_STRING_LENGTH - 3).fill(0x61),
+						],
+					]),
+				],
+			}),
+		)
+		const thrown = captureError(() => msg.attachment(0))
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ index: 0, length: HOST_MAX_STRING_LENGTH + 1, max: HOST_MAX_STRING_LENGTH },
+		])
+	}, 60_000)
+
+	it('names an embedding attachment by its file name whatever the length of the embedded subject', () => {
+		const msg = new MSG(
+			buildMessageFile({
+				attachments: [
+					embedMessage(
+						{
+							streams: [
+								[
+									PROPERTY_TAGS.subjectString8,
+									new Uint8Array(HOST_MAX_STRING_LENGTH - 3).fill(0x61),
+								],
+							],
+						},
+						[[PROPERTY_TAGS.fileName, encodeUnicodeValue('kept.msg')]],
+					),
+				],
+			}),
+		)
+
+		expect(msg.chain.messages[0]?.attachments.map((attachment) => attachment.name)).toEqual([
+			'kept.msg',
+		])
+		expect(msg.attachment(0).name).toBe('kept.msg')
+	}, 60_000)
 
 	it('keeps a custom storage attachment as a standalone compound file and chains no message for it', () => {
 		const ole = asciiBytes('ole stream')
@@ -693,6 +762,33 @@ describe('MSG — named properties', () => {
 		expect(start === undefined ? undefined : new Date(start).toISOString()).toBe(
 			'2026-12-01T10:00:00.000Z',
 		)
+	})
+
+	// the 15-bit index 32767 names the last GUID of 32765, after PS_MAPI and PS_PUBLIC_STRINGS at 1 and 2
+	it('resolves a named property whose entry names the last GUID a 15-bit index reaches', () => {
+		const guids = new Uint8Array(32_765 * 16)
+		guids.set(encodeMicrosoftUUID(PSETID_APPOINTMENT), guids.length - 16)
+		const entries = new Uint8Array(8)
+		const view = new DataView(entries.buffer)
+		view.setUint32(0, 0x820d, true)
+		view.setUint16(4, 32_767 << 1, true)
+		const fields = new MSG(
+			buildMessageFile({
+				properties: [[0x80000040, encodeFileTimeValue(new Date('2026-12-01T10:00:00Z'))]],
+				nodes: [
+					{
+						name: '__nameid_version1.0',
+						children: [
+							{ name: '__substg1.0_00020102', bytes: guids },
+							{ name: '__substg1.0_00030102', bytes: entries },
+							{ name: '__substg1.0_00040102', bytes: new Uint8Array(0) },
+						],
+					},
+				],
+			}),
+		).fields
+
+		expect(fields?.appointmentStart).toBe(new Date('2026-12-01T10:00:00Z').toUTCString())
 	})
 
 	it('keys no field by a string entry whose name offset reads as a mapped long id, such as appointmentLocation (0x8208)', () => {
@@ -1809,6 +1905,24 @@ describe('MSG — non-CFB / malformed input throws typed MSGError', () => {
 		const thrown = captureError(() => new MSG(toArrayBuffer(bytes)))
 		expect(isMSGError(thrown)).toBe(true)
 	})
+
+	// 0x0C1A001E and 0x0C1F001E hold PidTagSenderName and PidTagSenderEmailAddress as PT_STRING8
+	it('throws MSGError RANGE for a sender whose formatted address passes HOST_MAX_STRING_LENGTH, through new MSG and createMSG', () => {
+		const bytes = buildMessageFile({
+			streams: [
+				[0x0c1a001e, new Uint8Array(HOST_MAX_STRING_LENGTH - 2).fill(0x61)],
+				[0x0c1f001e, asciiBytes('x')],
+			],
+		})
+		const thrown = captureError(() => new MSG(bytes))
+		const result = createMSG(bytes)
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ length: HOST_MAX_STRING_LENGTH + 2, max: HOST_MAX_STRING_LENGTH },
+		])
+		expect(result.success ? 'parsed' : isMSGError(result.error) && result.error.code).toBe('RANGE')
+	}, 60_000)
 })
 
 // === detached input and attachment ownership

@@ -517,8 +517,10 @@ export interface MSGInterface {
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
-	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or resized below the span the instance was built over, and with code `MALFORMED`
+	 * for every index when the parsed format is `'eml'`, when the input's buffer is
+	 * detached or resized below the span the instance was built over, and when an embedded
+	 * message's name, its subject or display name with `.msg` appended, would pass
+	 * `HOST_MAX_STRING_LENGTH` code units, and with code `MALFORMED`
 	 * when the input's bytes changed after construction so that a chain names a sector the file
 	 * does not hold
 	 */

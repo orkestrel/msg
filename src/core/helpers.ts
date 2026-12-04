@@ -341,18 +341,20 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
  * ```
  */
 export function extractRTFHTML(rtf: Uint8Array): string | undefined {
+	// The state an open group restores at its `}`, linked to the state of the group around it.
+	type Frame = {
+		readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
+		readonly hidden: boolean
+		readonly font: number | undefined
+		readonly uc: number
+		readonly parent: Frame | undefined
+	}
 	if (rtf.length > RTF_MAX_BYTES) return undefined
 	// Each byte reads as one character, so a control word's name is a slice of this text.
 	const source = decodeText(rtf, 'windows-1252') ?? ''
 	// The emitted bytes never outnumber the input bytes, and each run decodes in one codepage.
 	const buffer = new Uint8Array(rtf.length)
 	const runs: Array<{ readonly start: number; readonly codepage: number }> = []
-	const frames: Array<{
-		readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
-		readonly hidden: boolean
-		readonly font: number | undefined
-		readonly uc: number
-	}> = []
 	const fonts: Array<{ readonly font: number; readonly codepage: number }> = []
 	let lexer: 'text' | 'escape' | 'word' | 'parameter' | 'hex' | 'nibble' | 'end' = 'text'
 	let start = 0
@@ -363,10 +365,13 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 	let tokens = 0
 	let html = false
 	let ansi = 1252
-	let destination: (typeof frames)[number]['destination'] = 'body'
+	let destination: Frame['destination'] = 'body'
 	let hidden = false
 	let font: number | undefined = undefined
 	let uc = 1
+	// A popped frame is unreferenced, so the reader holds only the frames of the open groups.
+	let frame: Frame | undefined = undefined
+	let depth = 0
 	let skip = 0
 	let codepages: ReadonlyMap<number, number> | undefined = undefined
 	let page: number | undefined = undefined
@@ -493,23 +498,25 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 		}
 		if (!literal && byte === 0x7b) {
 			tokens++
-			if ((!html && tokens >= 12) || frames.length === RTF_MAX_DEPTH) return undefined
-			frames.push({ destination, hidden, font, uc })
+			if ((!html && tokens >= 12) || depth === RTF_MAX_DEPTH) return undefined
+			frame = { destination, hidden, font, uc, parent: frame }
+			depth++
 			skip = 0
 			continue
 		}
 		if (!literal && byte === 0x7d) {
-			const saved = frames.pop()
-			if (saved === undefined) return undefined
-			if (destination === 'fonts' && saved.destination !== 'fonts') {
+			if (frame === undefined) return undefined
+			if (destination === 'fonts' && frame.destination !== 'fonts') {
 				codepages = new Map(fonts.map((entry) => [entry.font, entry.codepage]))
 			}
-			destination = saved.destination
-			hidden = saved.hidden
-			font = saved.font
-			uc = saved.uc
+			destination = frame.destination
+			hidden = frame.hidden
+			font = frame.font
+			uc = frame.uc
+			frame = frame.parent
+			depth--
 			skip = 0
-			lexer = frames.length === 0 ? 'end' : 'text'
+			lexer = depth === 0 ? 'end' : 'text'
 			continue
 		}
 		if (!literal && newline) continue
@@ -570,6 +577,29 @@ export function roundUpToMultiple(value: number, boundary: number): number {
 export function computeSectors(bytes: number, sectorSize: number): number {
 	if (bytes <= 0) return 0
 	return roundUpToMultiple(bytes, sectorSize) / sectorSize
+}
+
+/**
+ * Computes the byte length of an embedded message's property stream in its standalone burn: the
+ * stream with its 24-byte header widened to the top-level 32 bytes, plus one 16-byte
+ * `PidTagMessageCodepage` entry when a codepage is appended.
+ *
+ * @remarks
+ * A stream shorter than its 24-byte header counts as the whole header, which the burn zero-fills.
+ *
+ * @param size - The property stream's byte length in the parsed file
+ * @param codepage - The codepage the burn appends, or `undefined` when it appends none
+ * @returns The byte length the standalone burn writes for the stream
+ *
+ * @example
+ * ```ts
+ * computePaddedLength(40, undefined) // 48
+ * computePaddedLength(40, 1252) // 64
+ * computePaddedLength(0, undefined) // 32
+ * ```
+ */
+export function computePaddedLength(size: number, codepage: number | undefined): number {
+	return Math.max(size, 24) + (codepage === undefined ? 8 : 24)
 }
 
 /**
@@ -1026,6 +1056,8 @@ export function decodePercentEncoding(text: string): Uint8Array {
  *
  * @param text - The header value, without its name
  * @returns The value and its parameter map, keyed by lowercase name
+ * @throws {@link MSGError} with code `RANGE` when a parameter value decodes from more than
+ * {@link HOST_MAX_STRING_LENGTH} bytes
  *
  * @example
  * ```ts
@@ -1125,6 +1157,8 @@ export function extractMIMEHeader(text: string): MIMEHeader {
  *
  * @param text - The header block, lines separated by CRLF or LF
  * @returns The header map
+ * @throws {@link MSGError} with code `RANGE` when a parameter value of a field
+ * {@link MIME_PARAMETER_HEADERS} lists decodes from more than {@link HOST_MAX_STRING_LENGTH} bytes
  *
  * @example
  * ```ts
@@ -1190,6 +1224,8 @@ export function decodeMIMEEncoding(body: Uint8Array, encoding: string): Uint8Arr
  * @param encoding - The `Content-Transfer-Encoding` value, case-insensitive
  * @param charset - The part's `charset` parameter, or `undefined` when it carries none
  * @returns The decoded text, with the line endings the body carries
+ * @throws {@link MSGError} with code `RANGE` when the transfer-decoded bytes number more than
+ * {@link HOST_MAX_STRING_LENGTH}, before the host decoder runs
  *
  * @example
  * ```ts
@@ -1227,6 +1263,8 @@ export function decodeMIMEText(
  *
  * @param text - Header value string potentially containing encoded words
  * @returns Decoded string
+ * @throws {@link MSGError} with code `RANGE` when the decoded bytes of one run of adjacent words
+ * that share a charset number more than {@link HOST_MAX_STRING_LENGTH}
  *
  * @example
  * ```ts
@@ -1269,11 +1307,22 @@ export function decodeMIMEWords(text: string): string {
  * @param name - Display name
  * @param email - Email address
  * @returns Formatted address string
+ * @throws {@link MSGError} with code `RANGE` when the trimmed name and address together would
+ * format past {@link HOST_MAX_STRING_LENGTH} code units, before the string is built
  */
 export function formatEmailAddress(name: string | undefined, email: string | undefined): string {
 	const n = name?.trim() ?? ''
 	const e = email?.trim() ?? ''
-	if (n.length > 0 && e.length > 0) return `${n} <${e}>`
+	if (n.length > 0 && e.length > 0) {
+		const length = n.length + e.length + 3
+		if (length > HOST_MAX_STRING_LENGTH) {
+			throw new MSGError('RANGE', 'Formatted address exceeds the longest string the host builds', {
+				length,
+				max: HOST_MAX_STRING_LENGTH,
+			})
+		}
+		return `${n} <${e}>`
+	}
 	if (n.length > 0) return n
 	return e
 }
@@ -1293,6 +1342,8 @@ export function formatEmailAddress(name: string | undefined, email: string | und
  *
  * @param value - The address list, such as a `To` header value
  * @returns One rendered entry per mailbox, in list order
+ * @throws {@link MSGError} with code `RANGE` when a display name's encoded words decode from more
+ * than {@link HOST_MAX_STRING_LENGTH} bytes, or a mailbox would format past that many code units
  *
  * @example
  * ```ts
@@ -1398,6 +1449,8 @@ export function messageToHTML(message: EmailMessage): HTMLDocument {
  *
  * @param document - The document to scan, such as the one {@link messageToHTML} returns
  * @returns The referenced ids, in document order
+ * @throws {@link MSGError} with code `RANGE` when an `img` `src` names a `cid:` id whose
+ * percent-decoded bytes are strict UTF-8 and number more than {@link HOST_MAX_STRING_LENGTH}
  *
  * @example
  * ```ts

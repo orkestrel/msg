@@ -80,6 +80,7 @@ import {
 	MSG_MAX_BURN_FACTOR,
 	FALLBACK_ATTACHMENT_NAME,
 	FALLBACK_CHARSET,
+	HOST_MAX_STRING_LENGTH,
 } from './constants.js'
 import {
 	detectFormat,
@@ -93,6 +94,7 @@ import {
 	readMicrosoftUUID,
 	resolveCodepage,
 	compareCFBName,
+	computePaddedLength,
 } from './helpers.js'
 import { parseMIMEPart } from './parsers.js'
 import { burnCFB, collectMessages, extractMessageFromMSG } from './shapers.js'
@@ -289,8 +291,10 @@ export class MSG implements MSGInterface {
 	 * @param index - Zero-based index into the parsed attachment list
 	 * @returns File name and raw binary content
 	 * @throws {@link MSGError} with code `RANGE` when the index is out of bounds,
-	 * for every index when the parsed format is `'eml'`, and when the input's buffer is
-	 * detached or resized below the span the instance was built over, and with code `MALFORMED`
+	 * for every index when the parsed format is `'eml'`, when the input's buffer is
+	 * detached or resized below the span the instance was built over, and when an embedded
+	 * message's name, its subject or display name with `.msg` appended, would pass
+	 * {@link HOST_MAX_STRING_LENGTH} code units, and with code `MALFORMED`
 	 * when the input's bytes changed after construction so that a chain names a sector the file
 	 * does not hold
 	 */
@@ -379,7 +383,7 @@ export class MSG implements MSGInterface {
 			const padded = (storage.children ?? []).reduce((sum, index) => {
 				const child = this.#properties[index]
 				return child?.category === MSG_CATEGORY_DOCUMENT && child.name === '__properties_version1.0'
-					? sum + this.#paddedLength(child, inherited) - child.size
+					? sum + computePaddedLength(child.size, inherited) - child.size
 					: sum
 			}, 0)
 			const copied = attachment.embedded === true ? named + padded : 0
@@ -420,21 +424,31 @@ export class MSG implements MSGInterface {
 		const storage =
 			attachment.folder === undefined ? undefined : this.#properties[attachment.folder]
 		if (storage !== undefined && attachment.embedded === true) {
-			const subject = attachment.nested?.subject ?? ''
-			const display = attachment.name ?? ''
-			const name = [
-				attachment.fileName ?? '',
-				attachment.fileNameShort ?? '',
-				subject === '' ? '' : `${subject}.msg`,
-				display === '' ? '' : `${display}.msg`,
-			].find((candidate) => candidate !== '')
+			const named = [attachment.fileName ?? '', attachment.fileNameShort ?? ''].find(
+				(candidate) => candidate !== '',
+			)
+			// the subject, else the display name, gains `.msg` only when no file name names the attachment
+			const stem =
+				named === undefined
+					? [attachment.nested?.subject ?? '', attachment.name ?? ''].find(
+							(candidate) => candidate !== '',
+						)
+					: undefined
+			const length = (stem?.length ?? 0) + 4
+			if (stem !== undefined && length > HOST_MAX_STRING_LENGTH) {
+				throw new MSGError(
+					'RANGE',
+					`Attachment ${index} name with .msg appended exceeds the longest string the host builds`,
+					{ index, length, max: HOST_MAX_STRING_LENGTH },
+				)
+			}
 			// a standalone file has no ancestor to inherit from, so it carries the inherited codepage itself
 			const inherited =
 				attachment.nested?.messageCodepage === undefined
 					? (attachment.messageCodepage ?? codepage)
 					: undefined
 			return {
-				name: name ?? FALLBACK_ATTACHMENT_NAME,
+				name: named ?? (stem === undefined ? FALLBACK_ATTACHMENT_NAME : `${stem}.msg`),
 				bytes: this.#burnFolder(storage, true, inherited),
 			}
 		}
@@ -1192,8 +1206,8 @@ export class MSG implements MSGInterface {
 			.toLowerCase()
 	}
 
-	// one pass: the first messageCodepage record names the codepage, an attachMethod record of 5
-	// marks an embedded message, and the last record that carries a name keys it
+	// the first messageCodepage record names the codepage, an attachMethod record of 5 marks an
+	// embedded message, and the last record that carries a name keys it
 	#foldPropertyStream(
 		bytes: Uint8Array,
 		headerSize: number,
@@ -1202,22 +1216,40 @@ export class MSG implements MSGInterface {
 		readonly codepage: unknown
 		readonly embeds: boolean
 	} {
+		return {
+			fixed: Object.fromEntries(this.#readRecords(bytes, headerSize)),
+			codepage: this.#readRecords(bytes, headerSize).find(
+				([key]) => key === 'messageCodepage',
+			)?.[1],
+			embeds: this.#readRecords(bytes, headerSize).some(
+				([key, value]) => key === 'attachMethod' && value === 5,
+			),
+		}
+	}
+
+	// the named pairs of the records before the first zero tag, read in place, so no array holds one
+	// element per record; a view as long as the record count iterates the record indexes
+	#readRecords(
+		bytes: Uint8Array,
+		headerSize: number,
+	): IteratorObject<readonly [string, unknown], undefined, unknown> {
 		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
 		const count = Math.floor(Math.max(0, bytes.length - headerSize) / 16)
-		const fixed = new Map<string, unknown>()
-		let codepage: unknown = undefined
-		let embeds = false
-		// an index loop reads each record in place, so no array holds one element per record
-		for (let index = 0; index < count; index++) {
-			const tag = view.getUint32(headerSize + index * 16, true)
-			if (tag === 0) break
-			for (const [key, value] of this.#readRecord(bytes, headerSize + index * 16, tag)) {
-				if (key === 'messageCodepage' && !fixed.has(key)) codepage = value
-				if (key === 'attachMethod' && value === 5) embeds = true
-				fixed.set(key, value)
-			}
-		}
-		return { fixed: Object.fromEntries(fixed), codepage, embeds }
+		const end =
+			bytes
+				.subarray(0, count)
+				.keys()
+				.find((index) => view.getUint32(headerSize + index * 16, true) === 0) ?? count
+		return bytes
+			.subarray(0, end)
+			.keys()
+			.flatMap((index) =>
+				this.#readRecord(
+					bytes,
+					headerSize + index * 16,
+					view.getUint32(headerSize + index * 16, true),
+				),
+			)
 	}
 
 	// fixed-size values only: a variable-size value lives in its own stream
@@ -1387,7 +1419,7 @@ export class MSG implements MSGInterface {
 					provider: padded
 						? this.#readPaddedEntry.bind(this, child, codepage)
 						: this.#readEntry.bind(this, child),
-					length: padded ? this.#paddedLength(child, codepage) : child.size,
+					length: padded ? computePaddedLength(child.size, codepage) : child.size,
 				}
 			})
 		// an embedded message carries no __nameid_version1.0 of its own, so a standalone burn takes the root's
@@ -1431,17 +1463,12 @@ export class MSG implements MSGInterface {
 		}
 	}
 
-	// the bytes #readPaddedEntry returns for `entry`: its 32-byte header, its entries, and the codepage entry
-	#paddedLength(entry: MSGDirectoryEntry, codepage: number | undefined): number {
-		return Math.max(entry.size, 24) + (codepage === undefined ? 8 : 24)
-	}
-
 	// widens an embedded message's 24-byte property header to the top-level 32 bytes, zero-filling a
 	// header the stream cuts short, then appends PidTagMessageCodepage (0x3FFD0003, PT_LONG, flags
 	// readable and writable) when `codepage` is set
 	#readPaddedEntry(entry: MSGDirectoryEntry, codepage: number | undefined): Uint8Array {
 		const source = this.#readEntry(entry)
-		const target = new Uint8Array(this.#paddedLength(entry, codepage))
+		const target = new Uint8Array(computePaddedLength(entry.size, codepage))
 		target.set(source.subarray(0, 24), 0)
 		target.set(source.subarray(24), 32)
 		if (codepage !== undefined) {

@@ -35,6 +35,7 @@ import {
 	readMicrosoftUUID,
 	roundUpToMultiple,
 	computeSectors,
+	computePaddedLength,
 	compareCFBName,
 	detectFormat,
 	scanDelimiters,
@@ -660,6 +661,24 @@ describe('computeSectors', () => {
 
 	it('counts the sectors of a byte count past 2^31', () => {
 		expect(computeSectors(2_147_483_680, 512)).toBe(4_194_305)
+	})
+})
+
+// the 24-byte embedded header widens to 32 bytes, and a PidTagMessageCodepage entry adds 16
+describe('computePaddedLength', () => {
+	it('adds the 8 header bytes to a stream when no codepage is appended', () => {
+		expect(computePaddedLength(24, undefined)).toBe(32)
+		expect(computePaddedLength(40, undefined)).toBe(48)
+	})
+
+	it('adds the 8 header bytes and one 16-byte entry when a codepage is appended', () => {
+		expect(computePaddedLength(24, 1252)).toBe(48)
+		expect(computePaddedLength(40, 0)).toBe(64)
+	})
+
+	it('counts a stream shorter than its 24-byte header as the whole header', () => {
+		expect(computePaddedLength(0, undefined)).toBe(32)
+		expect(computePaddedLength(10, 1251)).toBe(48)
 	})
 })
 
@@ -1544,6 +1563,17 @@ describe('formatEmailAddress', () => {
 
 	it('returns an empty string when neither is given', () => {
 		expect(formatEmailAddress(undefined, undefined)).toBe('')
+	})
+
+	it('throws MSGError RANGE for an address one code unit past HOST_MAX_STRING_LENGTH and formats one at it', () => {
+		const name = 'a'.repeat(HOST_MAX_STRING_LENGTH - 3)
+		const thrown = captureError(() => formatEmailAddress(name, 'x'))
+
+		expect(isMSGError(thrown) ? [thrown.code, thrown.context] : thrown).toEqual([
+			'RANGE',
+			{ length: HOST_MAX_STRING_LENGTH + 1, max: HOST_MAX_STRING_LENGTH },
+		])
+		expect(formatEmailAddress(name.slice(1), 'x')).toHaveLength(HOST_MAX_STRING_LENGTH)
 	})
 })
 
