@@ -1057,7 +1057,22 @@ export function extractMIMEHeader(text: string): MIMEHeader {
 			},
 		]
 	})
-	const params = Array.from(Map.groupBy(fields, (field) => field.base)).flatMap(([base, group]) => {
+	// `Map.groupBy` past the host's key limit ends the process; the `Map` constructor throws instead
+	const firsts = new Map(
+		fields.map((field, position) => [field.base, position] as const).toReversed(),
+	)
+	const ordered = fields
+		.map((field) => ({ field, first: firsts.get(field.base) ?? 0 }))
+		.toSorted((left, right) => left.first - right.first)
+		.map((entry) => entry.field)
+	const starts = ordered.flatMap((field, position) =>
+		ordered[position - 1]?.base === field.base ? [] : [position],
+	)
+	const groups = starts.map((start, rank) =>
+		ordered.slice(start, starts[rank + 1] ?? ordered.length),
+	)
+	const params = groups.flatMap((group) => {
+		const base = group[0]?.base ?? ''
 		const plain = group.find((field) => field.index === undefined && !field.extended)
 		const whole = group.find((field) => field.index === undefined && field.extended)
 		// Reversed, so the first of two sections with one index is the one the map keeps.

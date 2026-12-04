@@ -1297,6 +1297,15 @@ describe('extractMIMEHeader', () => {
 	it('returns an empty value and no parameters for empty text', () => {
 		expect(extractMIMEHeader('')).toStrictEqual({ value: '', params: new Map() })
 	})
+
+	it('orders parameters by the first segment of each name and assembles interleaved sections', () => {
+		const header = extractMIMEHeader('attachment; title*1=b; size=1; title*0=a; size=9; id="7"')
+		expect(Array.from(header.params)).toEqual([
+			['title', 'ab'],
+			['size', '1'],
+			['id', '7'],
+		])
+	})
 })
 
 describe('scanSeparators', () => {

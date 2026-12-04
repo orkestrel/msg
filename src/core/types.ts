@@ -6,7 +6,7 @@
  * @remarks
  * - `UNSUPPORTED` — the input is not a recognized MSG/EML format
  * - `MALFORMED` — the input claims a recognized format but is structurally invalid
- * - `CYCLE` — a sector chain revisits a sector or names more sectors than the file has, a storage's sibling tree names one index twice, the directory tree reaches an entry twice, or a directory or MIME structure nests past its depth bound
+ * - `CYCLE` — a sector chain revisits a sector or names more sectors than the file has, a storage's sibling tree names one entry twice, the directory tree reaches an entry twice, or a directory or MIME structure nests past its depth bound
  * - `RANGE` — a computed offset, length, index, or burn volume falls outside the valid bounds, or the input's buffer is detached or resized below the input's span
  * - `BURN` — the CFB binary writer could not reconstitute the entry list
  */

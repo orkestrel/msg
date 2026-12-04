@@ -1541,39 +1541,42 @@ describe('MSG — a directory tree that reaches an entry twice', () => {
 		expect(new MSG(copy).fields?.subject).toBe('Shared')
 	})
 
-	it('still throws MSGError CYCLE for one index past the directory that a storage sibling tree names twice', () => {
-		const copy = new Uint8Array(
-			buildCompoundFile([
-				{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Shared') },
-				{
-					name: 'Archive',
-					// names of one length sort by letter, so the middle name roots the sibling tree
-					children: ['Annual', 'Budget', 'Ledger'].map((name) => ({
-						name,
-						bytes: new Uint8Array(0),
-					})),
-				},
-			]),
-		)
+	// in test.msg, `__substg1.0_00020102` is a leaf of the `__nameid_version1.0` sibling tree
+	it.each([
+		['an index past the directory', 9999],
+		['a negative index other than -1', -2],
+	])(
+		'parses test.msg with the intact fields and tree for a storage sibling tree that names %s twice',
+		(_label, index) => {
+			const intact = readFixture('test.msg')
+			const copy = readFixture('test.msg')
+			const view = new DataView(copy.buffer)
+			const leaf = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_00020102\0', 'utf16le'))
+			const fields = [MSG_PROP_PREVIOUS_PROPERTY_OFFSET, MSG_PROP_NEXT_PROPERTY_OFFSET]
+			const links = fields.map((field) => view.getInt32(leaf + field, true))
+			for (const field of fields) view.setInt32(leaf + field, index, true)
+
+			const msg = new MSG(copy)
+			expect([leaf % 128, links, copy.length / 128 < 9999]).toEqual([0, [-1, -1], true])
+			expect(msg.fields).toEqual(new MSG(intact).fields)
+			expect(msg.burn()).toEqual(new MSG(intact).burn())
+		},
+	)
+
+	it('throws MSGError CYCLE naming the sibling chain for a directory entry that one storage sibling tree names twice', () => {
+		const copy = readFixture('test.msg')
 		const view = new DataView(copy.buffer)
-		const leaves = ['Annual', 'Ledger'].map((name) =>
-			Buffer.from(copy).indexOf(Buffer.from(`${name}\0`, 'utf16le')),
-		)
-		const links = leaves.map((leaf) => [
-			view.getInt32(leaf + MSG_PROP_PREVIOUS_PROPERTY_OFFSET, true),
-			view.getInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
-		])
-		for (const leaf of leaves) view.setInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, 9999, true)
+		const storage = Buffer.from(copy).indexOf(Buffer.from('__nameid_version1.0\0', 'utf16le'))
+		const leaf = Buffer.from(copy).indexOf(Buffer.from('__substg1.0_00020102\0', 'utf16le'))
+		const root = view.getInt32(storage + MSG_PROP_CHILD_PROPERTY_OFFSET, true)
+		const next = view.getInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, true)
+		view.setInt32(leaf + MSG_PROP_NEXT_PROPERTY_OFFSET, root, true)
 
 		const thrown = captureError(() => new MSG(copy))
-		expect(links).toEqual([
-			[-1, -1],
-			[-1, -1],
-		])
-		expect(isMSGError(thrown) ? [thrown.code, thrown.context?.index] : thrown).toEqual([
-			'CYCLE',
-			9999,
-		])
+		expect([storage % 128, leaf % 128, next, root > 0]).toEqual([0, 0, -1, true])
+		expect(
+			isMSGError(thrown) ? [thrown.code, thrown.context?.index, thrown.message] : thrown,
+		).toEqual(['CYCLE', root, `Directory sibling chain revisits property index ${root}`])
 	})
 })
 

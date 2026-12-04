@@ -727,11 +727,8 @@ export class MSG implements MSGInterface {
 			})
 		}
 		const children: number[] = []
-
-		// no mark holds an index past the directory, so this set refuses one named twice in one tree
-		const outside = new Set<number>()
 		const owner = nodeIndex + 1
-		this.#nameSibling(named, outside, owner, node.child)
+		this.#nameSibling(named, owner, node.child)
 		const stack: Array<{ readonly emit: boolean; readonly index: number }> = [
 			{ emit: false, index: node.child },
 		]
@@ -757,7 +754,7 @@ export class MSG implements MSGInterface {
 					this.#buildHierarchy(props, step.index, reached, named, depth + 1)
 				}
 				if (current.next !== MSG_PROP_NO_INDEX) {
-					if (this.#nameSibling(named, outside, owner, current.next)) {
+					if (this.#nameSibling(named, owner, current.next)) {
 						throw new MSGError(
 							'CYCLE',
 							`Directory sibling chain revisits property index ${current.next}`,
@@ -770,7 +767,7 @@ export class MSG implements MSGInterface {
 				}
 				stack.push({ emit: true, index: step.index })
 				if (current.previous !== MSG_PROP_NO_INDEX) {
-					if (this.#nameSibling(named, outside, owner, current.previous)) {
+					if (this.#nameSibling(named, owner, current.previous)) {
 						throw new MSGError(
 							'CYCLE',
 							`Directory sibling chain revisits property index ${current.previous}`,
@@ -791,14 +788,10 @@ export class MSG implements MSGInterface {
 	}
 
 	// marks `index` named in the tree `owner` walks and answers whether that tree named it before
-	#nameSibling(named: Int32Array, outside: Set<number>, owner: number, index: number): boolean {
-		if (index >= 0 && index < named.length) {
-			const before = named[index] === owner
-			named[index] = owner
-			return before
-		}
-		const before = outside.has(index)
-		outside.add(index)
+	#nameSibling(named: Int32Array, owner: number, index: number): boolean {
+		if (index < 0 || index >= named.length) return false
+		const before = named[index] === owner
+		named[index] = owner
 		return before
 	}
 
