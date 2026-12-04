@@ -861,6 +861,8 @@ export function detectFormat(
  * @param body - The multipart body bytes, after the container's header block
  * @param boundary - The container's `boundary` parameter
  * @returns The delimiter records in ascending order, each ending where the next content begins
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `boundary` holds
+ * more than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -869,6 +871,7 @@ export function detectFormat(
  * ```
  */
 export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIMEDelimiter[] {
+	requireMIMEHeaderLength(boundary)
 	const delimiters: MIMEDelimiter[] = []
 	if (boundary === '' || boundary.includes('\n')) return delimiters
 	const delimiter = new TextEncoder().encode(`--${boundary}`)
@@ -896,6 +899,28 @@ export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIM
 }
 
 /**
+ * Refuses header text longer than the longest header block `parseMIMEPart` accepts.
+ *
+ * @param text - The header text, or a `boundary` parameter, to measure
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units
+ *
+ * @example
+ * ```ts
+ * requireMIMEHeaderLength('Subject: Minutes') // undefined
+ * requireMIMEHeaderLength('a'.repeat(MIME_MAX_HEADER_BYTES + 1)) // throws MSGError, code RANGE
+ * ```
+ */
+export function requireMIMEHeaderLength(text: string): void {
+	if (text.length > MIME_MAX_HEADER_BYTES) {
+		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
+			length: text.length,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	}
+}
+
+/**
  * Scans structured header text for the offsets of each separator character that sits outside a
  * quoted string, a comment, and an angle-bracketed address.
  *
@@ -918,12 +943,7 @@ export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIM
  * ```
  */
 export function scanSeparators(text: string, separators: string): readonly number[] {
-	if (text.length > MIME_MAX_HEADER_BYTES) {
-		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
-			length: text.length,
-			max: MIME_MAX_HEADER_BYTES,
-		})
-	}
+	requireMIMEHeaderLength(text)
 	const marks = new Uint8Array(text.length)
 	let quoted = false
 	let escaped = false
@@ -1191,12 +1211,7 @@ export function extractMIMEHeader(text: string): MIMEHeader {
  * ```
  */
 export function extractMIMEHeaders(text: string): ReadonlyMap<string, MIMEHeader> {
-	if (text.length > MIME_MAX_HEADER_BYTES) {
-		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
-			length: text.length,
-			max: MIME_MAX_HEADER_BYTES,
-		})
-	}
+	requireMIMEHeaderLength(text)
 	const fields = text
 		.replace(/\r?\n(?=[ \t])/g, '')
 		.split(/\r?\n/)
@@ -1302,12 +1317,7 @@ export function decodeMIMEText(
  * ```
  */
 export function decodeMIMEWords(text: string): string {
-	if (text.length > MIME_MAX_HEADER_BYTES) {
-		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
-			length: text.length,
-			max: MIME_MAX_HEADER_BYTES,
-		})
-	}
+	requireMIMEHeaderLength(text)
 	const words = Array.from(text.matchAll(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g), (match) => {
 		const [whole, label = '', form = '', encoded = ''] = match
 		const base64 = form.toUpperCase() === 'B'
@@ -1428,11 +1438,12 @@ export function inferExtension(mimeType?: string, fileName?: string): string {
 	}
 
 	if (mimeType !== undefined) {
-		const normalized = mimeType.split(';')[0]?.trim().toLowerCase()
-		if (normalized !== undefined) {
-			const ext = MIME_EXTENSIONS.get(normalized)
-			if (ext !== undefined) return ext
-		}
+		const semicolon = mimeType.indexOf(';')
+		const normalized = (semicolon === -1 ? mimeType : mimeType.slice(0, semicolon))
+			.trim()
+			.toLowerCase()
+		const ext = MIME_EXTENSIONS.get(normalized)
+		if (ext !== undefined) return ext
 	}
 
 	return '.bin'

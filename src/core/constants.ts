@@ -711,16 +711,15 @@ export const EML_MAX_BYTES = HOST_MAX_STRING_LENGTH
 
 /**
  * Caps the byte length of a part's header block `parseMIMEPart` accepts, the bytes before the
- * part's first empty line, and the code units of the header text each header helper reads
- * (16777216).
+ * part's first empty line (16777216).
  *
  * @remarks
  * A part with no empty line is all header block. The header readers build one entry per field,
  * parameter, section, line, and encoded-word byte of a block, and a block within the cap keeps
  * each of them under the host's collection and array limits. `scanSeparators`, `removeComments`,
  * `unquoteText`, `extractMIMEHeader`, `extractMIMEHeaders`, `decodeMIMEWords`, and
- * `extractAddresses` refuse text past the cap with code `RANGE`, so a direct call meets the same
- * bound as a parsed block.
+ * `extractAddresses` refuse text past the cap with code `RANGE`, and `scanDelimiters` refuses a
+ * `boundary` past the cap, so a direct call meets the same bound as a parsed block.
  */
 export const MIME_MAX_HEADER_BYTES = 16_777_216
 
@@ -731,9 +730,8 @@ export const MIME_MAX_HEADER_BYTES = 16_777_216
  *
  * @remarks
  * The `html` body, or the `text` body when the `html` body is empty, past this length is refused
- * with code `RANGE` before `@orkestrel/html` runs. The figure is the Q25 ruling's fallback, taken
- * because the step from this figure to the primary figure, 4 times it, read over its bar on
- * `@orkestrel/html` 0.0.22.
+ * with code `RANGE` before `@orkestrel/html` runs. The figure is a fixed fallback:
+ * `@orkestrel/html` 0.0.22 read more than 4 times the time for 4 times this length.
  */
 export const HTML_MAX_LENGTH = 4_194_304
 
@@ -742,7 +740,7 @@ export const HTML_MAX_LENGTH = 4_194_304
  *
  * @remarks
  * Every element, comment, and doctype opens with one `<`, so the count bounds the containers
- * `@orkestrel/html` 0.0.22 holds per pass. The figure is the Q25 ruling's fallback, taken because
- * the step from this figure to the primary figure, 4 times it, read over its bar on that release.
+ * `@orkestrel/html` 0.0.22 holds per pass. The figure is a fixed fallback: `@orkestrel/html`
+ * 0.0.22 read more than 4 times the time for 4 times this count.
  */
 export const HTML_MAX_OPENERS = 262_144

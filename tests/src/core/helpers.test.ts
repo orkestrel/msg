@@ -43,6 +43,7 @@ import {
 	compareCFBName,
 	detectFormat,
 	scanDelimiters,
+	requireMIMEHeaderLength,
 	scanSeparators,
 	removeComments,
 	unquoteText,
@@ -1004,7 +1005,10 @@ describe('decompressRTF', () => {
 		const body = frameCompressedRTF(
 			new Uint8Array(Math.ceil((RTF_MAX_BYTES + 1) / 8)),
 			RTF_MAX_BYTES + 1,
+			RTF_UNCOMPRESSED_MAGIC,
 		)
+		// All-zero content has CRC 0, the CRC a MELA frame writes, so this frame skips `computeRTFCRC`.
+		new DataView(body.buffer).setUint32(8, RTF_COMPRESSED_MAGIC, true)
 		const before = process.memoryUsage().arrayBuffers
 		const output = decompressRTF(body)
 		// A preallocated output at this RAWSIZE adds 64 MiB of array buffers until collected.
@@ -1218,6 +1222,10 @@ describe('inferExtension', () => {
 		expect(inferExtension('application/x-custom')).toBe('.bin')
 		expect(inferExtension(undefined, 'no-extension-here')).toBe('.bin')
 	})
+
+	it('answers .bin for a mime type of 134217729 semicolons without splitting it', () => {
+		expect(inferExtension(';'.repeat(134_217_729))).toBe('.bin')
+	})
 })
 
 describe('extractMIMEHeaders', () => {
@@ -1416,6 +1424,44 @@ describe('scanDelimiters', () => {
 			expected.map(([start, end, final]) => ({ start, end, final })),
 		)
 	})
+
+	it(
+		'answers [] for a boundary of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = scanDelimiters(new Uint8Array(0), 'b'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() =>
+				scanDelimiters(new Uint8Array(0), 'b'.repeat(MIME_MAX_HEADER_BYTES + 1)),
+			)
+
+			expect(at).toEqual([])
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
+})
+
+describe('requireMIMEHeaderLength', () => {
+	it(
+		'returns at MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = captureError(() => requireMIMEHeaderLength('a'.repeat(MIME_MAX_HEADER_BYTES)))
+			const past = captureError(() =>
+				requireMIMEHeaderLength('a'.repeat(MIME_MAX_HEADER_BYTES + 1)),
+			)
+
+			expect(at).toBeUndefined()
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('removeComments', () => {

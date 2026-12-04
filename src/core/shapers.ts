@@ -510,8 +510,10 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  * @returns Structured EmailMessage
  * @throws {@link MSGError} with code `RANGE` when a body or a header value decodes from at least
  * `HOST_MAX_STRING_LENGTH` bytes, or at least `HOST_MAX_UTF16_BYTES` bytes under a UTF-16 label, or
- * a mailbox would format past `HOST_MAX_STRING_LENGTH` code units, or a header value holds more
- * than `MIME_MAX_HEADER_BYTES` code units
+ * a mailbox would format past `HOST_MAX_STRING_LENGTH` code units, or the `from`, `to`, `cc`, or
+ * `subject` value, an attachment's `content-id` value, or an enclosed message's `subject` value
+ * holds more than `MIME_MAX_HEADER_BYTES` code units, or a `multipart/*` part with no child
+ * carries a `boundary` parameter that long
  *
  * @example
  * ```ts

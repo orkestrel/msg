@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { EmailMessage, MSGBurnerEntry, MSGFieldData } from '@src/core'
+import type { EmailMessage, MIMEPart, MSGBurnerEntry, MSGFieldData } from '@src/core'
 import {
 	burnCFB,
 	collectMessages,
@@ -684,26 +684,94 @@ describe('burnCFB — allocation boundaries (round-trip)', () => {
 	})
 })
 
-describe('extractMessage', () => {
-	it('throws MSGError RANGE for a caller-built part whose subject holds one code unit past MIME_MAX_HEADER_BYTES', () => {
-		const subject = {
-			value: 'a'.repeat(MIME_MAX_HEADER_BYTES + 1),
-			params: new Map<string, string>(),
-		}
-		const thrown = captureError(() =>
-			extractMessage({
-				headers: new Map([['subject', subject]]),
-				body: new Uint8Array(),
-				parts: [],
-			}),
-		)
+const PAST_BOUND_TEXT = 'a'.repeat(MIME_MAX_HEADER_BYTES + 1)
 
-		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
-		expect(isMSGError(thrown) && thrown.context).toEqual({
-			length: MIME_MAX_HEADER_BYTES + 1,
-			max: MIME_MAX_HEADER_BYTES,
-		})
-	})
+const PAST_BOUND: ReadonlyArray<readonly [string, MIMEPart]> = [
+	[
+		'from on the root',
+		{
+			headers: new Map([['from', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'to on the root',
+		{
+			headers: new Map([['to', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'cc on the root',
+		{
+			headers: new Map([['cc', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'subject on the root',
+		{
+			headers: new Map([['subject', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'content-id on an attachment root',
+		{
+			headers: new Map([
+				['content-type', { value: 'application/pdf', params: new Map() }],
+				['content-id', { value: PAST_BOUND_TEXT, params: new Map() }],
+			]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'subject on an enclosed message',
+		{
+			headers: new Map([['content-type', { value: 'message/rfc822', params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [
+				{
+					headers: new Map([['subject', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+					body: new Uint8Array(),
+					parts: [],
+				},
+			],
+		},
+	],
+	[
+		'boundary on a multipart root with no part',
+		{
+			headers: new Map([
+				[
+					'content-type',
+					{ value: 'multipart/mixed', params: new Map([['boundary', PAST_BOUND_TEXT]]) },
+				],
+			]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+]
+
+describe('extractMessage', () => {
+	it.for(PAST_BOUND)(
+		'throws MSGError RANGE for %s one code unit past MIME_MAX_HEADER_BYTES',
+		([, part]) => {
+			const thrown = captureError(() => extractMessage(part))
+
+			expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+			expect(isMSGError(thrown) && thrown.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 
 	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
 		const raw = buildEml(
