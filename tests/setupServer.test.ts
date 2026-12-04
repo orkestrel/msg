@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { captureError } from '@orkestrel/test'
+import { captureError, requireValue } from '@orkestrel/test'
 import {
 	FALLBACK_ATTACHMENT_NAME,
 	MSG,
@@ -13,13 +13,58 @@ import {
 	RTF_MAX_DEPTH,
 	RTF_UNCOMPRESSED_MAGIC,
 	decompressRTF,
+	extractRTFHTML,
 	fileTimeToUTCString,
+	isMSGError,
 	isMSGFile,
+	parseMIMEPart,
 	readMicrosoftUUID,
 } from '@src/core'
 import { asciiBytes, patchBytes } from './setup.js'
 import {
 	BURN_EDGES,
+	CENSUS_BLOCK_SEEDS,
+	CENSUS_BODY_LINES,
+	CENSUS_CALLS,
+	CENSUS_DEPTHS,
+	CENSUS_HEADER_FIELDS,
+	CENSUS_HEADER_LINES,
+	CENSUS_NAMED_RECORDS,
+	CENSUS_NESTED_EML,
+	CENSUS_RECORD_FIELDS,
+	CENSUS_REFUSALS,
+	CENSUS_SEEDS,
+	CENSUS_WORDS,
+	RTF_DRAW_LITERALS,
+	RTF_DRAW_WORDS,
+	SCALE_MSG_FAMILIES,
+	SCALE_PATCHES,
+	VOLUME_BUILDERS,
+	buildCensusMessage,
+	buildExpandingRTF,
+	buildHeaderBlockEML,
+	buildLineFeedBoundaryEML,
+	buildPairsFile,
+	buildRTFDocument,
+	buildReachedFile,
+	buildStreamMessage,
+	collectCensusOutcomes,
+	collectCensusSources,
+	collectChainSectors,
+	collectDirectoryOffsets,
+	collectDirectoryRecords,
+	collectFATSectors,
+	drawCensusInput,
+	drawRTFDocument,
+	driveEveryCall,
+	encodeRepeated,
+	formCensusInput,
+	mutateCensusEML,
+	mutateCensusMSG,
+	pickCensusItem,
+	readRecordName,
+	readScaleBase,
+	tallyCensusOutcomes,
 	EMBEDDED_NAMES,
 	PROPERTY_TAGS,
 	PSETID_APPOINTMENT,
@@ -723,6 +768,786 @@ describe('computeBurnVolume', () => {
 		expect(computeBurnVolume({ ...fixture, properties: 40 })).toBe(2553)
 		// a 16-byte stream under a root codepage: 24 + 24 bytes per property stream
 		expect(computeBurnVolume({ ...fixture, properties: 16, codepage: 1251 })).toBe(2553)
+	})
+})
+
+describe('CENSUS_CALLS', () => {
+	it('names each public call the census drives, every refusal among them', () => {
+		expect(CENSUS_CALLS).toEqual([
+			'construct',
+			'create',
+			'chain',
+			'fields',
+			'attachment(i)',
+			'attachment(past)',
+			'burn',
+			'renderMessageHTML',
+			'renderMessageText',
+			'parseMIMEPart',
+			'extractMessage',
+			'collectMessages',
+		])
+		expect(CENSUS_REFUSALS.filter((call) => !CENSUS_CALLS.includes(call))).toEqual([])
+	})
+})
+
+describe('CENSUS_REFUSALS', () => {
+	it('names the calls whose refusal the census inputs reach', () => {
+		expect(CENSUS_REFUSALS).toEqual([
+			'construct',
+			'create',
+			'attachment(i)',
+			'attachment(past)',
+			'burn',
+			'parseMIMEPart',
+		])
+	})
+})
+
+describe('CENSUS_SEEDS', () => {
+	it('counts a positive whole number of seeds', () => {
+		expect(Number.isSafeInteger(CENSUS_SEEDS) && CENSUS_SEEDS > 0).toBe(true)
+	})
+})
+
+describe('CENSUS_BLOCK_SEEDS', () => {
+	it('splits the gated seeds into whole blocks', () => {
+		expect(Number.isSafeInteger(CENSUS_BLOCK_SEEDS) && CENSUS_BLOCK_SEEDS > 0).toBe(true)
+		expect(CENSUS_SEEDS % CENSUS_BLOCK_SEEDS).toBe(0)
+	})
+})
+
+describe('CENSUS_DEPTHS', () => {
+	it('lists malformed depths parseMIMEPart refuses with RANGE and one past MIME_MAX_DEPTH it refuses with CYCLE', () => {
+		const bytes = asciiBytes('Subject: Figures\r\n\r\nBody')
+
+		expect(parseMIMEPart(bytes, 0).body.length).toBe(4)
+		expect(
+			CENSUS_DEPTHS.map((depth) => {
+				const thrown = captureError(() => parseMIMEPart(bytes, depth))
+				return isMSGError(thrown) && thrown.code
+			}),
+		).toEqual(['RANGE', 'RANGE', 'RANGE', 'CYCLE'])
+	})
+})
+
+describe('CENSUS_WORDS', () => {
+	it('lists unsigned 32-bit values, the signed edge and the chain marks among them', () => {
+		expect(
+			CENSUS_WORDS.filter((word) => !(Number.isSafeInteger(word) && word >= 0 && word < 2 ** 32)),
+		).toEqual([])
+		expect(
+			[0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff].filter(
+				(word) => !CENSUS_WORDS.includes(word),
+			),
+		).toEqual([])
+	})
+})
+
+describe('CENSUS_RECORD_FIELDS', () => {
+	it('lists only the name length, category, sibling, child, start, and size offsets of a directory record', () => {
+		expect([...new Set(CENSUS_RECORD_FIELDS)].sort((left, right) => left - right)).toEqual([
+			0x40, 0x42, 0x44, 0x48, 0x4c, 0x74, 0x78,
+		])
+	})
+})
+
+describe('CENSUS_HEADER_FIELDS', () => {
+	it('lists offsets from the sector shift through the second header DIFAT slot', () => {
+		expect(CENSUS_HEADER_FIELDS.filter((field) => field < 0x1e || field > 0x50)).toEqual([])
+	})
+})
+
+describe('CENSUS_NAMED_RECORDS', () => {
+	it('matches the property, embedding, attachment, recipient, and name-map records', () => {
+		expect(
+			[
+				'__properties_version1.0',
+				'__substg1.0_3701000D',
+				'__attach_version1.0_#00000000',
+				'__recip_version1.0_#00000000',
+				'__nameid_version1.0',
+				'Root Entry',
+				'__substg1.0_00020102',
+				'__substg1.0_0037001F',
+			].map((name) => CENSUS_NAMED_RECORDS.test(name)),
+		).toEqual([true, true, true, true, true, true, true, false])
+	})
+})
+
+describe('CENSUS_HEADER_LINES', () => {
+	it('lists single header lines that each open with a field name and a colon', () => {
+		expect(
+			CENSUS_HEADER_LINES.filter((line) => !/^[A-Za-z-]+: /u.test(line) || line.includes('\n')),
+		).toEqual([])
+	})
+})
+
+describe('CENSUS_BODY_LINES', () => {
+	it('lists body lines that each hold no line feed', () => {
+		expect(CENSUS_BODY_LINES.filter((line) => line.includes('\n'))).toEqual([])
+		expect(CENSUS_BODY_LINES).toContain('--outer--')
+	})
+})
+
+describe('CENSUS_NESTED_EML', () => {
+	it('parses into the alternative pair, the enclosed message, and the digest it describes', () => {
+		const part = parseMIMEPart(asciiBytes(CENSUS_NESTED_EML))
+
+		expect(part.parts.map((child) => child.headers.get('content-type')?.value)).toEqual([
+			'multipart/alternative',
+			'message/rfc822',
+			'multipart/digest',
+		])
+		expect(
+			new MSG({ bytes: asciiBytes(CENSUS_NESTED_EML), name: 'message.eml' }).chain.messages.map(
+				(message) => message.subject,
+			),
+		).toEqual(['Quarterly figures', 'Inner'])
+	})
+})
+
+describe('pickCensusItem', () => {
+	it('picks the member the random source indexes and refuses an empty list', () => {
+		expect([0, 0.5, 0.999].map((roll) => pickCensusItem(() => roll, ['a', 'b', 'c']))).toEqual([
+			'a',
+			'b',
+			'c',
+		])
+		expect(captureError(() => pickCensusItem(() => 0, []))).toBeInstanceOf(Error)
+	})
+})
+
+describe('collectChainSectors', () => {
+	it('follows the FAT links from the start sector through the limit and stops at a mark', () => {
+		const bytes = buildChainFile([
+			[0, 1],
+			[1, 2],
+		])
+
+		expect(collectChainSectors(bytes, 0, 10)).toEqual([0, 1, 2])
+		expect(collectChainSectors(bytes, 0, 2)).toEqual([0, 1])
+		expect(collectChainSectors(bytes, -2, 10)).toEqual([])
+	})
+})
+
+describe('collectFATSectors', () => {
+	it('lists the header FAT slots, then the DIFAT chain, each sector marked as a FAT sector', () => {
+		const bytes = requireValue(SCALE_MSG_FAMILIES.bigstream)(1800)
+		const view = new DataView(bytes.buffer)
+		const fat = collectFATSectors(bytes)
+		const marks = fat.map((sector) => {
+			const table = fat[Math.floor(sector / 128)] ?? 0
+			return view.getInt32((table + 1) * 512 + 4 * (sector % 128), true)
+		})
+
+		expect(view.getInt32(0x48, true)).toBe(1)
+		expect(fat).toHaveLength(view.getInt32(0x2c, true))
+		expect(fat.length).toBeGreaterThan(109)
+		expect(new Set(marks)).toEqual(new Set([-3]))
+		expect(collectFATSectors(buildChainFile([]))).toEqual([0])
+	})
+})
+
+describe('collectDirectoryOffsets', () => {
+	it('lists every record of the directory chain, empty records included, at its index', () => {
+		const bytes = buildStreamMessage('__substg1.0_1000001E', asciiBytes('Body'))
+		const offsets = collectDirectoryOffsets(bytes)
+
+		expect(offsets.length % 4).toBe(0)
+		expect(offsets.slice(0, 4).map((offset) => readRecordName(bytes, offset))).toEqual([
+			'Root Entry',
+			'__properties_version1.0',
+			'__substg1.0_1000001E',
+			'',
+		])
+	})
+})
+
+describe('collectDirectoryRecords', () => {
+	it('lists each record of the directory chain with a category, in record order', () => {
+		const bytes = buildStreamMessage('__substg1.0_1000001E', asciiBytes('Body'))
+
+		expect(collectDirectoryRecords(bytes).map((offset) => readRecordName(bytes, offset))).toEqual([
+			'Root Entry',
+			'__properties_version1.0',
+			'__substg1.0_1000001E',
+		])
+	})
+})
+
+describe('readRecordName', () => {
+	it('reads the UTF-16 name cut at the record name length, without its terminator', () => {
+		const bytes = buildStreamMessage('__substg1.0_1000001E', asciiBytes('Body'))
+		const root = requireValue(collectDirectoryRecords(bytes)[0])
+
+		expect(readRecordName(bytes, root)).toBe('Root Entry')
+		expect(readRecordName(patchBytes(bytes, [[root + 0x40, 6]]), root)).toBe('Ro')
+	})
+})
+
+describe('buildCensusMessage', () => {
+	it('builds a file whose embeddings each parse, the third over a 16-byte property stream', () => {
+		const message = new MSG(buildCensusMessage())
+		const embedded = [0, 1, 2].map((index) => new MSG(message.attachment(index).bytes))
+
+		expect(message.chain.messages[0]?.subject).toBe('Root')
+		expect(message.fields?.attachments?.map((attachment) => attachment.embedded === true)).toEqual([
+			true,
+			true,
+			true,
+			false,
+		])
+		expect(embedded.map((each) => each.chain.messages[0]?.subject)).toEqual([
+			'First',
+			'Second',
+			'Short',
+		])
+		expect(message.attachment(3).bytes.length).toBe(300)
+	})
+})
+
+describe('collectCensusSources', () => {
+	it('collects the four fixtures, the crafted file, and the two .eml seeds with their records', () => {
+		const sources = collectCensusSources()
+
+		expect(sources.map((source) => [source.name, source.format])).toEqual([
+			['attachmentFiles.msg', 'msg'],
+			['msgInMsg.msg', 'msg'],
+			['test.msg', 'msg'],
+			['unicode1.msg', 'msg'],
+			['census.msg', 'msg'],
+			['related.eml', 'eml'],
+			['nested.eml', 'eml'],
+		])
+		expect(
+			sources.map((source) =>
+				source.format === 'msg'
+					? readRecordName(source.bytes, requireValue(source.records[0]))
+					: source.records.length,
+			),
+		).toEqual(['Root Entry', 'Root Entry', 'Root Entry', 'Root Entry', 'Root Entry', 0, 0])
+	})
+})
+
+describe('mutateCensusMSG', () => {
+	it('applies the header round the random source selects at each of its rounds', () => {
+		const source = requireValue(collectCensusSources()[2])
+		const mutated = mutateCensusMSG(() => 0.55, source)
+
+		expect(mutated.mutation).toBe('header+0x40=128 header+0x40=128')
+		expect(Array.from(mutated.bytes.subarray(0x40, 0x44))).toEqual([128, 0, 0, 0])
+		expect(mutated.bytes.length).toBe(source.bytes.length)
+	})
+
+	it('cuts the copy at the shortest cut its rounds draw', () => {
+		const source = requireValue(collectCensusSources()[2])
+		const cut = Math.floor(0.99 * source.bytes.length)
+
+		expect(mutateCensusMSG(() => 0.99, source)).toEqual({
+			bytes: source.bytes.slice(0, cut),
+			mutation: `truncate@${cut} truncate@${cut} truncate@${cut}`,
+		})
+	})
+})
+
+describe('mutateCensusEML', () => {
+	it('inserts the body line the random source selects at each of its rounds', () => {
+		const source = requireValue(collectCensusSources()[6])
+		const mutated = Buffer.from(mutateCensusEML(() => 0.4, source).bytes).toString('latin1')
+
+		expect(mutated.split('\r\n').filter((line) => line === '--outer  \t')).toHaveLength(2)
+		expect(mutated.length).toBe(CENSUS_NESTED_EML.length + 2 * '--outer  \t\r\n'.length)
+	})
+})
+
+describe('formCensusInput', () => {
+	it('builds each form the random source selects', () => {
+		const bytes = readFixture('test.msg')
+		const forms = [0, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99].map((roll) =>
+			formCensusInput(() => roll, bytes, 'msg'),
+		)
+		const views = forms.map(({ input }) => (input instanceof Uint8Array ? input : undefined))
+
+		expect(forms.map(({ form }) => form)).toEqual([
+			'plain',
+			'offset',
+			'buffer',
+			'arraybuffer',
+			'resized',
+			'detached',
+			'shrunk',
+		])
+		expect(views.map((view) => view?.byteLength)).toEqual([
+			bytes.length,
+			bytes.length,
+			bytes.length,
+			undefined,
+			0,
+			0,
+			bytes.length,
+		])
+		expect([views[1]?.byteOffset, Buffer.isBuffer(views[2]), views[5]?.buffer.byteLength]).toEqual([
+			37,
+			true,
+			0,
+		])
+		forms[6]?.release?.()
+		expect(views[6]?.byteLength).toBe(0)
+	})
+
+	it('wraps an .eml view in an input named message.eml', () => {
+		const bytes = asciiBytes('Subject: Figures\r\n\r\nBody')
+
+		expect(formCensusInput(() => 0, bytes, 'eml').input).toEqual({ bytes, name: 'message.eml' })
+	})
+})
+
+describe('drawCensusInput', () => {
+	it('draws the same input from the same seed and both formats across seeds', () => {
+		const sources = collectCensusSources()
+		const first = drawCensusInput(sources, 7)
+		const again = drawCensusInput(sources, 7)
+		const formats = new Set(
+			Array.from({ length: 40 }, (_, index) => drawCensusInput(sources, index + 1).format),
+		)
+
+		expect([again.source, again.mutation, again.form, again.depth]).toEqual([
+			first.source,
+			first.mutation,
+			first.form,
+			first.depth,
+		])
+		expect(again.bytes).toEqual(first.bytes)
+		expect(formats).toEqual(new Set(['msg', 'eml']))
+	})
+})
+
+describe('collectCensusOutcomes', () => {
+	it('records each call on an intact .msg and refuses a view its resized buffer leaves out', () => {
+		const bytes = readFixture('test.msg')
+		const base = {
+			seed: 0,
+			source: 'test.msg',
+			format: 'msg',
+			mutation: '',
+			bytes,
+			depth: 0,
+		} as const
+		const intact = collectCensusOutcomes({ ...base, form: 'plain', input: bytes })
+		const resized = collectCensusOutcomes({ ...base, ...formCensusInput(() => 0.9, bytes, 'msg') })
+
+		expect(
+			intact.filter((outcome) => outcome.verdict !== 'returned').map((outcome) => outcome.call),
+		).toEqual(['attachment(past)'])
+		expect(new Set(intact.map((outcome) => outcome.call))).toEqual(
+			new Set([
+				'construct',
+				'create',
+				'chain',
+				'fields',
+				'attachment(i)',
+				'attachment(past)',
+				'burn',
+				'renderMessageHTML',
+				'renderMessageText',
+			]),
+		)
+		expect(resized.map((outcome) => [outcome.call, outcome.verdict, outcome.detail])).toEqual([
+			['construct', 'refused', 'RANGE'],
+			['create', 'refused', 'RANGE'],
+		])
+	})
+
+	it('drives parseMIMEPart, extractMessage, and collectMessages on an .eml', () => {
+		const bytes = asciiBytes('Subject: Figures\r\n\r\nBody')
+		const outcomes = collectCensusOutcomes({
+			seed: 0,
+			source: 'message.eml',
+			format: 'eml',
+			mutation: '',
+			form: 'plain',
+			bytes,
+			input: { bytes, name: 'message.eml' },
+			depth: -1,
+		})
+
+		expect(
+			outcomes
+				.filter((outcome) => outcome.call === 'parseMIMEPart')
+				.map((outcome) => outcome.detail),
+		).toEqual(['RANGE'])
+		expect(outcomes.some((outcome) => outcome.call === 'extractMessage')).toBe(false)
+	})
+})
+
+describe('tallyCensusOutcomes', () => {
+	it('counts each call by verdict with a row for every census call', () => {
+		const outcome = { seed: 1, format: 'msg', form: 'plain', level: 0, detail: '' } as const
+		const tally = tallyCensusOutcomes([
+			{ ...outcome, call: 'burn', verdict: 'returned' },
+			{ ...outcome, call: 'burn', verdict: 'refused' },
+			{ ...outcome, call: 'burn', verdict: 'refused' },
+			{ ...outcome, call: 'chain', verdict: 'thrown' },
+		])
+
+		expect([...tally.keys()]).toEqual(CENSUS_CALLS)
+		expect([tally.get('burn'), tally.get('chain'), tally.get('create')]).toEqual([
+			{ returned: 1, refused: 2, thrown: 0 },
+			{ returned: 0, refused: 0, thrown: 1 },
+			{ returned: 0, refused: 0, thrown: 0 },
+		])
+	})
+})
+
+describe('encodeRepeated', () => {
+	it('encodes the head, each unit, and the tail as UTF-8 in one buffer', () => {
+		expect(new TextDecoder().decode(encodeRepeated('<', 3, (index) => `é${index}`, '>'))).toBe(
+			'<é0é1é2>',
+		)
+		expect(encodeRepeated('', 0, () => 'x', '')).toEqual(new Uint8Array(0))
+	})
+})
+
+describe('buildStreamMessage', () => {
+	it('builds a .msg whose root holds the named stream the parser reads', () => {
+		expect(
+			new MSG(buildStreamMessage('__substg1.0_1000001E', asciiBytes('Body'))).chain.messages[0]
+				?.text,
+		).toBe('Body')
+	})
+})
+
+describe('buildExpandingRTF', () => {
+	it('builds an LZFu body that decompresses to the raw size rounded up to 17', () => {
+		expect(
+			[1, 17, 136, 137, 1000].map((raw) => decompressRTF(buildExpandingRTF(raw))?.length),
+		).toEqual([17, 17, 136, 153, 1003])
+	})
+})
+
+describe('VOLUME_BUILDERS', () => {
+	it('builds each volume mode the census records cite', () => {
+		expect(Object.keys(VOLUME_BUILDERS).sort()).toEqual([
+			'eml-ids',
+			'eml-label',
+			'eml-lines',
+			'eml-names',
+			'eml-params',
+			'eml-parts',
+			'eml-sections',
+			'eml-utf16',
+			'eml-word',
+			'eml-words',
+			'msg-fonts',
+			'msg-groups',
+			'msg-nameid',
+			'msg-props',
+			'msg-rtf',
+			'msg-string8',
+			'msg-unicode',
+		])
+	})
+
+	it.each([
+		['eml-names', 'headers', 5],
+		['eml-params', 'params', 4],
+		['eml-sections', 'joined', 4],
+		['eml-ids', 'attachments', 4],
+		['eml-lines', 'headers', 1],
+		['eml-word', 'subject', 4],
+		['eml-label', 'subject', 1],
+		['eml-words', 'subject', 4],
+		['eml-parts', 'parts', 4],
+		['eml-utf16', 'text', 2],
+		['msg-string8', 'text', 4],
+		['msg-unicode', 'text', 2],
+		['msg-rtf', 'decompressed', 17],
+		['msg-fonts', 'html', 3],
+		['msg-groups', 'html', 3],
+	])('builds %s at 4 units with %s reading %i', (mode, _, expected) => {
+		const input = requireValue(VOLUME_BUILDERS[mode])(4)
+		const part =
+			input instanceof Uint8Array || input instanceof ArrayBuffer
+				? undefined
+				: parseMIMEPart(input.bytes)
+		const type = part?.headers.get('content-type')
+		const instance = new MSG(input)
+		const message = instance.chain.messages[0]
+		const rtf = instance.fields?.compressedRTF
+		const readings: Readonly<Record<string, number | undefined>> = {
+			'eml-names': part?.headers.size,
+			'eml-params': type?.params.size,
+			'eml-sections': type?.params.get('p')?.length,
+			'eml-ids': message?.attachments.length,
+			'eml-lines': part?.headers.size,
+			'eml-word': message?.subject.length,
+			'eml-label': message?.subject.length,
+			'eml-words': message?.subject.length,
+			'eml-parts': part?.parts.length,
+			'eml-utf16': message?.text === '慡慡' ? message.text.length : undefined,
+			'msg-string8': message?.text.length,
+			'msg-unicode': message?.text.length,
+			'msg-rtf': rtf === undefined ? undefined : decompressRTF(rtf)?.length,
+			'msg-fonts': message?.html.length,
+			'msg-groups': message?.html.length,
+		}
+
+		expect(readings[mode]).toBe(expected)
+	})
+
+	it('builds msg-props and msg-nameid streams of 16 and 8 bytes per unit that construct', () => {
+		const read = ['msg-props', 'msg-nameid'].map((mode) => {
+			const input = requireValue(VOLUME_BUILDERS[mode])(4)
+			const bytes = input instanceof Uint8Array ? input : new Uint8Array(0)
+			const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+			return {
+				constructed: new MSG(input).fields !== undefined,
+				sizes: collectDirectoryRecords(bytes)
+					.slice(1)
+					.map((offset) => view.getUint32(offset + 0x78, true)),
+			}
+		})
+
+		// msg-props at 134,217,728 units is the 2,147,483,680-byte stream: 32 + 16 bytes per record
+		expect(read).toEqual([
+			{ constructed: true, sizes: [32 + 16 * 4] },
+			{ constructed: true, sizes: [32, 0, 0, 8 * 4] },
+		])
+	})
+})
+
+describe('buildReachedFile', () => {
+	it('builds a root storage of empty streams named by index in base 36', () => {
+		const bytes = buildReachedFile(37)
+		const names = collectDirectoryRecords(bytes).map((offset) => readRecordName(bytes, offset))
+
+		expect(names).toHaveLength(38)
+		expect([names[0], names[1], names[37]]).toEqual(['Root Entry', '0', '10'])
+		expect(new MSG(bytes).chain.messages).toHaveLength(1)
+	})
+})
+
+describe('buildPairsFile', () => {
+	it('repeats PidTagMessageFlags in the root property stream, record i holding i', () => {
+		const bytes = buildPairsFile(3)
+		const offset = requireValue(collectDirectoryRecords(bytes)[1])
+		const stream = new MSG(bytes).fields
+
+		expect(readRecordName(bytes, offset)).toBe('__properties_version1.0')
+		expect(new DataView(bytes.buffer).getUint32(offset + 0x78, true)).toBe(32 + 3 * 16)
+		expect(stream?.messageFlags).toBe(2)
+	})
+})
+
+describe('RTF_DRAW_WORDS', () => {
+	it('lists control words and control symbols, each opening with a backslash', () => {
+		expect(RTF_DRAW_WORDS.filter((word) => !word.startsWith('\\'))).toEqual([])
+	})
+})
+
+describe('RTF_DRAW_LITERALS', () => {
+	it('lists literal runs of single bytes', () => {
+		expect(
+			RTF_DRAW_LITERALS.filter((literal) =>
+				Array.from(literal).some((character) => character.charCodeAt(0) > 0xff),
+			),
+		).toEqual([])
+	})
+})
+
+describe('drawRTFDocument', () => {
+	it('draws the same document from the same seed, most under the encapsulating head', () => {
+		const documents = Array.from({ length: 100 }, (_, index) => drawRTFDocument(index + 1))
+		const head = asciiBytes('{\\rtf1\\ansi\\fromhtml1 ')
+		const headed = documents.filter((bytes) => head.every((byte, index) => bytes[index] === byte))
+
+		expect(drawRTFDocument(3)).toEqual(documents[2])
+		expect(headed.length).toBeGreaterThan(50)
+		expect(headed.length).toBeLessThan(100)
+		expect(
+			documents.map((bytes) => {
+				const framed = frameCompressedRTF(bytes, bytes.length, RTF_UNCOMPRESSED_MAGIC)
+				return decompressRTF(framed)?.length === bytes.length
+			}),
+		).not.toContain(false)
+	})
+})
+
+describe('buildHeaderBlockEML', () => {
+	it('builds an .eml whose header block holds exactly the given byte count', () => {
+		const bytes = buildHeaderBlockEML(40)
+		const text = Buffer.from(bytes).toString('latin1')
+
+		expect(text.indexOf('\r\n\r\n') + 2).toBe(40)
+		expect(parseMIMEPart(bytes).headers.get('subject')?.value).toBe('a'.repeat(29))
+	})
+})
+
+describe('buildRTFDocument', () => {
+	it('builds an RTF document of exactly the given length that encapsulates <p>', () => {
+		expect([34, 100].map((length) => buildRTFDocument(length).length)).toEqual([34, 100])
+		expect(extractRTFHTML(buildRTFDocument(100))).toBe('<p>')
+	})
+})
+
+describe('SCALE_MSG_FAMILIES', () => {
+	it.each([
+		['attachments', 16, 3, 0, 1],
+		['embedded', 22, 3, 0, 4],
+		['recipients', 16, 0, 3, 1],
+		['streams', 7, 0, 0, 1],
+		['named', 11, 0, 0, 1],
+		['wide', 14, 0, 0, 1],
+		['bigstream', 5, 0, 0, 1],
+		['ministreams', 7, 0, 0, 1],
+		['rtf', 5, 0, 0, 1],
+		['rtfLongWord', 5, 0, 0, 1],
+		['rtfGroups', 5, 0, 0, 1],
+	])(
+		'builds %s at 3 units with %i records, %i attachments, %i recipients, and %i messages',
+		(family, records, attachments, recipients, messages) => {
+			const bytes = requireValue(SCALE_MSG_FAMILIES[family])(3)
+			const instance = new MSG(bytes)
+
+			expect([
+				collectDirectoryRecords(bytes).length,
+				instance.fields?.attachments?.length ?? 0,
+				instance.fields?.recipients?.length ?? 0,
+				instance.chain.messages.length,
+			]).toEqual([records, attachments, recipients, messages])
+			expect(driveEveryCall(bytes, 'msg')).toEqual([])
+		},
+	)
+
+	it('builds the RTF bodies whose HTML grows with the unit count', () => {
+		const html = ['rtf', 'rtfLongWord', 'rtfGroups'].map(
+			(family) => new MSG(requireValue(SCALE_MSG_FAMILIES[family])(3)).chain.messages[0]?.html,
+		)
+
+		expect(html).toEqual([
+			'<p>cell\r\n<p>cell\r\n<p>cell\r\n',
+			'<p>text\r\n',
+			'<b><b><b>x<i><i><i>',
+		])
+		expect(
+			new MSG(requireValue(SCALE_MSG_FAMILIES.bigstream)(3)).chain.messages[0]?.html,
+		).toHaveLength(3 * 4096)
+	})
+})
+
+describe('SCALE_PATCHES', () => {
+	it('names the five pointer rules, each patch of the wide family constructing or refused with CYCLE', () => {
+		const wide = requireValue(SCALE_MSG_FAMILIES.wide)(3)
+
+		expect(Object.keys(SCALE_PATCHES)).toEqual([
+			'none',
+			'rightList',
+			'leftList',
+			'shareChild',
+			'innerLists',
+		])
+		expect(
+			Object.values(SCALE_PATCHES).map((patch) => {
+				const bytes = patch(wide)
+				const thrown = captureError(() => new MSG(bytes))
+				return [isMSGError(thrown) ? thrown.code : 'returned', driveEveryCall(bytes, 'msg')]
+			}),
+		).toEqual([
+			['returned', []],
+			['returned', []],
+			['returned', []],
+			['CYCLE', []],
+			['returned', []],
+		])
+	})
+
+	it('links the root children through next or previous alone under the list rules', () => {
+		const wide = requireValue(SCALE_MSG_FAMILIES.wide)(3)
+		const walk = (['rightList', 'leftList'] as const).map((patch) => {
+			const bytes = requireValue(SCALE_PATCHES[patch])(wide)
+			const offsets = collectDirectoryOffsets(bytes)
+			const view = new DataView(bytes.buffer)
+			const field = patch === 'rightList' ? 0x48 : 0x44
+			return Array.from({ length: 7 }).reduce<{
+				readonly index: number
+				readonly names: readonly string[]
+			}>(
+				(state) => {
+					const offset = offsets[state.index] ?? 0
+					return {
+						index: view.getInt32(offset + field, true),
+						names: [...state.names, readRecordName(bytes, offset)],
+					}
+				},
+				{ index: view.getInt32((offsets[0] ?? 0) + 0x4c, true), names: [] },
+			)
+		})
+
+		expect(walk.map((state) => state.index)).toEqual([-1, -1])
+		expect(walk[0]?.names).toEqual([
+			'F0',
+			'F1',
+			'F2',
+			'F3',
+			'__substg1.0_0037001F',
+			'__substg1.0_1000001F',
+			'__properties_version1.0',
+		])
+		expect(walk[1]?.names).toEqual(walk[0]?.names.toReversed())
+	})
+
+	it('points every storage at the first storage child under shareChild, and lists each storage under innerLists', () => {
+		const wide = requireValue(SCALE_MSG_FAMILIES.wide)(3)
+		const children = ['shareChild', 'innerLists'].map((patch) => {
+			const bytes = requireValue(SCALE_PATCHES[patch])(wide)
+			const view = new DataView(bytes.buffer)
+			return collectDirectoryRecords(bytes)
+				.filter((offset) => bytes[offset + 0x42] === 1)
+				.map((offset) => view.getInt32(offset + 0x4c, true))
+		})
+
+		expect(new Set(children[0])).toEqual(new Set([6]))
+		expect(children[1]).toEqual([5, 9, 11, 13])
+		expect(SCALE_PATCHES.none?.(wide)).toBe(wide)
+	})
+})
+
+describe('readScaleBase', () => {
+	it('reads the base count of each family under each pointer rule', () => {
+		expect(
+			[
+				['bigstream', 'rightList'],
+				['rtf', 'none'],
+				['attachments', 'innerLists'],
+				['attachments', 'leftList'],
+				['attachments', 'shareChild'],
+				['wide', 'none'],
+			].map(([family, patch]) => readScaleBase(family ?? '', patch ?? '')),
+		).toEqual([32, 1000, 4096, 4096, 512, 512])
+	})
+})
+
+describe('buildLineFeedBoundaryEML', () => {
+	it('builds a boundary of percent-encoded line feeds over a body of dash lines', () => {
+		const bytes = buildLineFeedBoundaryEML(2)
+
+		expect(Buffer.from(bytes).toString('latin1')).toBe(
+			"Content-Type: multipart/mixed; boundary*=utf-8''%0A--%0A--Z\r\n\r\n--\n--\n",
+		)
+		expect(parseMIMEPart(bytes).headers.get('content-type')?.params.get('boundary')).toBe(
+			'\n--\n--Z',
+		)
+		expect(driveEveryCall({ bytes, name: 'message.eml' }, 'eml')).toEqual([])
+	})
+})
+
+describe('driveEveryCall', () => {
+	it('returns no throw for an intact file or for one the constructor refuses', () => {
+		const bytes = readFixture('test.msg')
+
+		expect(driveEveryCall(bytes, 'msg')).toEqual([])
+		expect(driveEveryCall(new Uint8Array(3), 'msg')).toEqual([])
 	})
 })
 

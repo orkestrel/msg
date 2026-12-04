@@ -1,9 +1,10 @@
+import type { Result } from '@orkestrel/contract'
 import type { MatrixCase, MatrixSubject } from '@orkestrel/test'
-import type { MSGBurnerEntry } from '@src/core'
+import type { MSGBurnerEntry, MSGInput, MSGInterface } from '@src/core'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isSuccess } from '@orkestrel/contract'
+import { attempt, isSuccess, seededRandom } from '@orkestrel/contract'
 import { captureError, requireValue, resolveRoot } from '@orkestrel/test'
 import {
 	FALLBACK_ATTACHMENT_NAME,
@@ -22,10 +23,13 @@ import {
 	MSG_HEADER_SBAT_START_OFFSET,
 	MSG_HEADER_XBAT_COUNT_OFFSET,
 	MSG_HEADER_XBAT_START_OFFSET,
+	MSG_MINI_SECTOR_SIZE,
 	MSG_MINI_STREAM_CUTOFF,
+	MSG_PROP_CATEGORY_OFFSET,
 	MSG_PROP_CHILD_PROPERTY_OFFSET,
 	MSG_PROP_NAME_SIZE_OFFSET,
 	MSG_PROP_NEXT_PROPERTY_OFFSET,
+	MSG_PROP_PREVIOUS_PROPERTY_OFFSET,
 	MSG_PROP_SIZE_OFFSET,
 	MSG_PROP_START_BLOCK_OFFSET,
 	MSG_S_BIG_BLOCK_MARK,
@@ -35,13 +39,19 @@ import {
 	RTF_MAX_DEPTH,
 	RTF_UNCOMPRESSED_MAGIC,
 	burnCFB,
+	collectMessages,
+	compareCFBName,
 	createMSG,
+	extractMessage,
 	extractRTFHTML,
 	isMSGError,
 	isMSGFile,
 	parseMIMEPart,
+	renderMessageHTML,
+	renderMessageText,
 } from '@src/core'
 import {
+	asciiBytes,
 	bigBlockSizeOf,
 	buildEml,
 	buildNestedMultipart,
@@ -49,6 +59,7 @@ import {
 	readByte,
 	readPayload,
 	toArrayBuffer,
+	withByteOffset,
 } from './setup.js'
 
 /**
@@ -1576,4 +1587,1642 @@ export function buildHTMLMessage(parts: {
 			provider: () => bytes,
 		})),
 	])
+}
+
+// === Census
+
+/** Names the format of a census input. */
+export type CensusFormat = 'msg' | 'eml'
+
+/**
+ * Names how a census input reaches `new MSG` and `createMSG`.
+ *
+ * @remarks
+ * - `plain` — the mutated bytes themselves
+ * - `offset` — a view at a nonzero byte offset into a larger buffer
+ * - `buffer` — a Node `Buffer` copy
+ * - `arraybuffer` — a bare `ArrayBuffer` copy, which reads as raw `.msg` bytes
+ * - `resized` — a view that its resizable buffer, shrunk before construction, leaves out of bounds
+ * - `detached` — a view over a buffer transferred before construction
+ * - `shrunk` — a view whose resizable buffer shrinks to nothing after construction
+ */
+export type CensusForm =
+	| 'plain'
+	| 'offset'
+	| 'buffer'
+	| 'arraybuffer'
+	| 'resized'
+	| 'detached'
+	| 'shrunk'
+
+/** Names what one public call did: returned, refused with `MSGError`, or threw anything else. */
+export type CensusVerdict = 'returned' | 'refused' | 'thrown'
+
+/**
+ * Describes one seed the census mutates: its name, its format, its bytes, and, for `.msg`, the
+ * offset of each directory record whose category byte is nonzero.
+ */
+export interface CensusSource {
+	readonly name: string
+	readonly format: CensusFormat
+	readonly bytes: Uint8Array
+	readonly records: readonly number[]
+}
+
+/**
+ * Describes one census input drawn from a seed number.
+ *
+ * @remarks
+ * - `bytes` — the mutated bytes `parseMIMEPart` reads, apart from the form `input` takes
+ * - `depth` — the depth `parseMIMEPart` receives
+ * - `release` — what `shrunk` runs after construction to shrink the input's buffer to nothing
+ */
+export interface CensusInput {
+	readonly seed: number
+	readonly source: string
+	readonly format: CensusFormat
+	readonly mutation: string
+	readonly form: CensusForm
+	readonly bytes: Uint8Array
+	readonly input: MSGInput
+	readonly depth: number
+	readonly release?: () => void
+}
+
+/**
+ * Records one public call on one census input: the call, the verdict, and, for a refusal, the
+ * `MSGError` code, or, for a throw, the error's name, message, and top frames.
+ *
+ * @remarks
+ * `level` is 0 for the input and one more for each embedded attachment whose bytes were parsed again.
+ */
+export interface CensusOutcome {
+	readonly seed: number
+	readonly format: CensusFormat
+	readonly form: CensusForm
+	readonly level: number
+	readonly call: string
+	readonly verdict: CensusVerdict
+	readonly detail: string
+}
+
+/** Lists every public call the census drives, by the name its outcome records. */
+export const CENSUS_CALLS: readonly string[] = Object.freeze([
+	'construct',
+	'create',
+	'chain',
+	'fields',
+	'attachment(i)',
+	'attachment(past)',
+	'burn',
+	'renderMessageHTML',
+	'renderMessageText',
+	'parseMIMEPart',
+	'extractMessage',
+	'collectMessages',
+])
+
+/** Lists the census calls whose contract states a refusal the census inputs reach. */
+export const CENSUS_REFUSALS: readonly string[] = Object.freeze([
+	'construct',
+	'create',
+	'attachment(i)',
+	'attachment(past)',
+	'burn',
+	'parseMIMEPart',
+])
+
+/**
+ * Counts the seeds the gated census draws, from 1: past the first seed at which each control
+ * mutation of the census claims reads red.
+ */
+export const CENSUS_SEEDS = 20_000
+
+/** Counts the seeds one census block draws, so each block runs inside the default test budget. */
+export const CENSUS_BLOCK_SEEDS = 1_000
+
+/** Lists the `parseMIMEPart` depths the census passes in place of 0, each one the call refuses. */
+export const CENSUS_DEPTHS: readonly number[] = Object.freeze([
+	-1,
+	1.5,
+	Number.NaN,
+	MIME_MAX_DEPTH + 1,
+])
+
+/**
+ * Lists the 32-bit values the `.msg` mutator writes: small counts, sector and record edges, the
+ * signed edge, and the CFB chain marks.
+ */
+export const CENSUS_WORDS: readonly number[] = Object.freeze([
+	0, 1, 2, 7, 8, 15, 16, 23, 24, 31, 32, 63, 64, 127, 128, 511, 512, 4095, 4096, 4097, 0x7fffffff,
+	0x80000000, 0xfffffffa, 0xfffffffd, 0xfffffffe, 0xffffffff,
+])
+
+/**
+ * Lists the directory record fields the `.msg` mutator rewrites, weighted toward the size and start
+ * fields: size, start, child, previous, next, category, and name length.
+ */
+export const CENSUS_RECORD_FIELDS: readonly number[] = Object.freeze([
+	0x78, 0x78, 0x78, 0x74, 0x74, 0x4c, 0x44, 0x48, 0x42, 0x40,
+])
+
+/** Lists the CFB header fields the `.msg` mutator rewrites, the 16-bit sector shifts first. */
+export const CENSUS_HEADER_FIELDS: readonly number[] = Object.freeze([
+	0x1e, 0x20, 0x2c, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x50,
+])
+
+/** Matches the directory record names the `.msg` mutator rewrites twice as often as the rest. */
+export const CENSUS_NAMED_RECORDS =
+	/^(?:__properties|__substg1\.0_3701|__attach|__recip|__nameid|Root Entry|__substg1\.0_000[234])/u
+
+/**
+ * Lists the header lines the `.eml` mutator inserts or writes over: malformed and extended
+ * parameters, boundaries, charsets, transfer encodings, encoded words, and address lists.
+ */
+export const CENSUS_HEADER_LINES: readonly string[] = Object.freeze([
+	"Content-Type: multipart/mixed; boundary*=utf-8''a%0Ab",
+	"Content-Type: multipart/mixed; boundary*=utf-8''%ZZ%",
+	"Content-Type: multipart/mixed; boundary*0*=utf-8''a%; boundary*1*=%0",
+	'Content-Type: multipart/mixed; boundary=""',
+	`Content-Type: multipart/mixed; boundary="${'x'.repeat(200)}"`,
+	'Content-Type: multipart/mixed; boundary="--"',
+	'Content-Type: multipart/mixed; boundary="outer"',
+	'Content-Type: multipart/related; boundary="alt"; type="text/html"',
+	'Content-Type: message/rfc822',
+	'Content-Type: message/global',
+	'Content-Type: text/plain; charset="utf-16"',
+	'Content-Type: text/plain; charset="utf-32"',
+	'Content-Type: text/plain; charset="x-unknown"',
+	'Content-Type: text/html; charset=utf-7',
+	'Content-Type: ;;;',
+	'Content-Type: multipart/',
+	'Content-Transfer-Encoding: base64',
+	'Content-Transfer-Encoding: quoted-printable',
+	'Content-Transfer-Encoding: x-uuencode',
+	'Content-Transfer-Encoding: 8bit',
+	"Content-Disposition: attachment; filename*=utf-8''%E2%28%A1",
+	"Content-Disposition: attachment; filename*=x-bogus''%41",
+	"Content-Disposition: attachment; filename*0*=utf-8''a; filename*2=c",
+	'Content-ID: <<<>>>',
+	`Content-ID: <${'a'.repeat(1000)}@example.com>`,
+	'Subject: =?utf-8?B?****?=',
+	'Subject: =?unknown?Q?abc?= =?utf-8?Q?=FF=FE?=',
+	'Subject: =?utf-16?B?2D3eAA==?=',
+	'Subject: =?utf-8*en?Q?abc?=',
+	'From: "unterminated <ada@example.com>',
+	`To: ${'a@b, '.repeat(200)}`,
+	`X-Long: ${'=?utf-8?Q?a?= '.repeat(300)}`,
+])
+
+/** Lists the body lines the `.eml` mutator inserts: delimiter shapes and quoted-printable and Base64 fragments. */
+export const CENSUS_BODY_LINES: readonly string[] = Object.freeze([
+	'--outer',
+	'--outer--',
+	'--alt',
+	'--inner',
+	'--',
+	'--outer  \t',
+	'=',
+	'=\r',
+	'=XX',
+	'====',
+	'\u0000',
+	'begin 644 file',
+	'AAAA====AAAA',
+	'',
+])
+
+/**
+ * Holds the nested `.eml` sample the census mutates: a `multipart/alternative` text and HTML pair,
+ * an enclosed `message/rfc822` with a continued `boundary` and a Base64 part, and a
+ * `multipart/digest`, between a preamble and an epilogue.
+ */
+export const CENSUS_NESTED_EML = [
+	'From: Ada Example <ada@example.com>',
+	'Subject: =?utf-8?B?UXVhcnRlcmx5?= figures',
+	'MIME-Version: 1.0',
+	'Content-Type: multipart/mixed; boundary="outer"',
+	'',
+	'preamble',
+	'--outer',
+	'Content-Type: multipart/alternative; boundary="alt"',
+	'',
+	'--alt',
+	'Content-Type: text/plain; charset=iso-8859-2',
+	'Content-Transfer-Encoding: quoted-printable',
+	'',
+	'Totals =C3=A9 here=',
+	' continued',
+	'--alt',
+	'Content-Type: text/html; charset=utf-8',
+	'Content-Transfer-Encoding: base64',
+	'',
+	'PHA+VG90YWxzPC9wPg==',
+	'--alt--',
+	'--outer',
+	'Content-Type: message/rfc822',
+	"Content-Disposition: attachment; filename*=utf-8''figures%20Q1.eml",
+	'',
+	'From: Grace <grace@example.com>',
+	'Subject: Inner',
+	'Content-Type: multipart/mixed; boundary*0="in"; boundary*1="ner"',
+	'',
+	'--inner',
+	'Content-Type: application/octet-stream; name="data.bin"',
+	'Content-Transfer-Encoding: base64',
+	'Content-ID: <data@example.com>',
+	'',
+	'AAECAwQFBgc=',
+	'--inner--',
+	'--outer',
+	'Content-Type: multipart/digest; boundary="dig"',
+	'',
+	'--dig',
+	'',
+	'Subject: Digest entry',
+	'',
+	'Entry body',
+	'--dig--',
+	'--outer--',
+	'epilogue',
+].join('\r\n')
+
+/** Picks one member of a non-empty list with a seeded random source. */
+export function pickCensusItem<T>(random: () => number, items: readonly T[]): T {
+	return requireValue(
+		items[Math.floor(random() * items.length)],
+		'the census picks from an empty list',
+	)
+}
+
+/**
+ * Collects the FAT sector numbers of a compound file with 512-byte sectors: the header's 109 slots,
+ * then 127 per DIFAT sector along the DIFAT chain, up to the FAT sector count the header states.
+ */
+export function collectFATSectors(bytes: Uint8Array): readonly number[] {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const perSector = MSG_SECTOR_SIZE / 4 - 1
+	const count = Math.min(
+		view.getInt32(MSG_HEADER_BAT_COUNT_OFFSET, true),
+		Math.floor(bytes.length / MSG_SECTOR_SIZE),
+	)
+	const sectors: number[] = []
+	for (let slot = 0; slot < 109 && sectors.length < count; slot++) {
+		sectors.push(view.getInt32(MSG_HEADER_BAT_START_OFFSET + 4 * slot, true))
+	}
+	for (
+		let difat = view.getInt32(MSG_HEADER_XBAT_START_OFFSET, true);
+		difat >= 0 && sectors.length < count && (difat + 2) * MSG_SECTOR_SIZE <= bytes.length;
+		difat = view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * perSector, true)
+	) {
+		for (let slot = 0; slot < perSector && sectors.length < count; slot++) {
+			sectors.push(view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * slot, true))
+		}
+	}
+	return sectors
+}
+
+function readFATLink(view: DataView, fat: readonly number[], sector: number): number {
+	const table = fat[Math.floor(sector / (MSG_SECTOR_SIZE / 4))]
+	const offset =
+		table === undefined ? -1 : (table + 1) * MSG_SECTOR_SIZE + 4 * (sector % (MSG_SECTOR_SIZE / 4))
+	return offset >= 0 && offset + 4 <= view.byteLength ? view.getInt32(offset, true) : -2
+}
+
+/**
+ * Collects the sectors of a chain in a compound file with 512-byte sectors, from `start` through at
+ * most `limit` links, stopping at a mark or a link the FAT does not hold.
+ */
+export function collectChainSectors(
+	bytes: Uint8Array,
+	start: number,
+	limit: number,
+): readonly number[] {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const fat = collectFATSectors(bytes)
+	const sectors: number[] = []
+	for (
+		let sector = start;
+		sector >= 0 && sectors.length < limit;
+		sector = readFATLink(view, fat, sector)
+	) {
+		sectors.push(sector)
+	}
+	return sectors
+}
+
+/**
+ * Collects the offset of every directory record in the directory chain of a compound file with
+ * 512-byte sectors, so record `i` sits at index `i`.
+ */
+export function collectDirectoryOffsets(bytes: Uint8Array): readonly number[] {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const perSector = MSG_SECTOR_SIZE / MSG_DIRECTORY_ENTRY_SIZE
+	return collectChainSectors(
+		bytes,
+		view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true),
+		bytes.length / MSG_SECTOR_SIZE,
+	)
+		.flatMap((sector) =>
+			Array.from(
+				{ length: perSector },
+				(_, index) => (sector + 1) * MSG_SECTOR_SIZE + index * MSG_DIRECTORY_ENTRY_SIZE,
+			),
+		)
+		.filter((offset) => offset + MSG_DIRECTORY_ENTRY_SIZE <= bytes.length)
+}
+
+/**
+ * Collects the offset of every directory record whose category byte is nonzero, in a compound file
+ * with 512-byte sectors.
+ */
+export function collectDirectoryRecords(bytes: Uint8Array): readonly number[] {
+	return collectDirectoryOffsets(bytes).filter(
+		(offset) => bytes[offset + MSG_PROP_CATEGORY_OFFSET] !== 0,
+	)
+}
+
+/** Reads the name a directory record holds, cut at the record's name length. */
+export function readRecordName(bytes: Uint8Array, offset: number): string {
+	const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(
+		offset + MSG_PROP_NAME_SIZE_OFFSET,
+		true,
+	)
+	return Buffer.from(
+		bytes.subarray(offset, offset + Math.max(0, Math.min(64, length) - 2)),
+	).toString('utf16le')
+}
+
+/**
+ * Builds the crafted `.msg` file the census mutates beside the fixtures: a root with no codepage, a
+ * Unicode subject, a recipient, and a `__nameid_version1.0` storage; two attachments that embed a
+ * message, the second in codepage 1252 embedding a third; one attachment that embeds a message whose
+ * property stream holds 16 bytes and inherits no codepage; and one data attachment.
+ */
+export function buildCensusMessage(): Uint8Array {
+	return buildMessageFile({
+		streams: [[PROPERTY_TAGS.subject, encodeUnicodeValue('Root')]],
+		recipients: [
+			{
+				properties: [[PROPERTY_TAGS.recipientType, encodeFixedValue(1)]],
+				streams: [
+					[PROPERTY_TAGS.displayName, encodeUnicodeValue('Ada Example')],
+					[PROPERTY_TAGS.smtpAddress, encodeUnicodeValue('ada@example.com')],
+				],
+			},
+		],
+		attachments: [
+			embedMessage({
+				streams: [
+					[PROPERTY_TAGS.subjectString8, asciiBytes('First\0')],
+					[PROPERTY_TAGS.body, encodeUnicodeValue('Body of First')],
+				],
+			}),
+			embedMessage({
+				properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1252)]],
+				streams: [
+					[PROPERTY_TAGS.subjectString8, asciiBytes('Second\0')],
+					[PROPERTY_TAGS.body, encodeUnicodeValue('Body of Second')],
+				],
+				attachments: [
+					embedMessage({ streams: [[PROPERTY_TAGS.subjectString8, asciiBytes('Inner\0')]] }),
+				],
+			}),
+			embedPropertyStream(new Uint8Array(16), [
+				[PROPERTY_TAGS.subject, encodeUnicodeValue('Short')],
+			]),
+			{
+				properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(1)]],
+				streams: [
+					[PROPERTY_TAGS.attachData, new Uint8Array(300).fill(0x42)],
+					[PROPERTY_TAGS.fileName, encodeUnicodeValue('figures.bin')],
+				],
+			},
+		],
+		nodes: [
+			buildNameStorage([{ set: PSETID_APPOINTMENT, lid: 0x820d }], new Uint8Array(32).fill(0x41)),
+		],
+	})
+}
+
+/**
+ * Collects the census seeds: the four `.msg` fixtures, the crafted {@link buildCensusMessage} file,
+ * `tests/fixtures/related.eml`, and {@link CENSUS_NESTED_EML}.
+ */
+export function collectCensusSources(): readonly CensusSource[] {
+	const messages = [
+		...['attachmentFiles.msg', 'msgInMsg.msg', 'test.msg', 'unicode1.msg'].map(
+			(name) => [name, readFixture(name)] as const,
+		),
+		['census.msg', buildCensusMessage()] as const,
+	]
+	return [
+		...messages.map(([name, bytes]) => ({
+			name,
+			format: 'msg' as const,
+			bytes,
+			records: collectDirectoryRecords(bytes),
+		})),
+		{
+			name: 'related.eml',
+			format: 'eml',
+			bytes: new Uint8Array(readFileSync(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'related.eml'))),
+			records: [],
+		},
+		{ name: 'nested.eml', format: 'eml', bytes: asciiBytes(CENSUS_NESTED_EML), records: [] },
+	]
+}
+
+// one mutation round: little-endian byte edits, its note, and where it cuts the file
+interface CensusRound {
+	readonly edits: ReadonlyArray<readonly [number, number]>
+	readonly note: string
+	readonly cut?: number
+}
+
+function encodeWordEdits(
+	offset: number,
+	value: number,
+	width: number,
+): ReadonlyArray<readonly [number, number]> {
+	return Array.from({ length: width }, (_, index) => [
+		offset + index,
+		(value >>> (8 * index)) & 0xff,
+	])
+}
+
+// a past-the-file link: the last FAT link of a stream in regular sectors names a sector the file
+// lacks, or the start does when the stream needs one sector
+function drawLinkRound(random: () => number, source: CensusSource): CensusRound {
+	const { bytes, records } = source
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const streams = records.filter((offset) => {
+		const size = view.getUint32(offset + MSG_PROP_SIZE_OFFSET, true)
+		return (
+			bytes[offset + MSG_PROP_CATEGORY_OFFSET] === MSG_CATEGORY_DOCUMENT &&
+			size >= MSG_MINI_STREAM_CUTOFF &&
+			size <= bytes.length
+		)
+	})
+	if (streams.length === 0) return { edits: [], note: 'link:none' }
+	const record = pickCensusItem(random, streams)
+	const size = view.getUint32(record + MSG_PROP_SIZE_OFFSET, true)
+	const sectors = collectChainSectors(
+		bytes,
+		view.getInt32(record + MSG_PROP_START_BLOCK_OFFSET, true),
+		Math.ceil(size / MSG_SECTOR_SIZE),
+	)
+	const past = Math.ceil(bytes.length / MSG_SECTOR_SIZE) - 1 + Math.floor(random() * 3)
+	const penultimate = sectors.at(-2)
+	return {
+		edits: encodeWordEdits(
+			penultimate === undefined
+				? record + MSG_PROP_START_BLOCK_OFFSET
+				: locateFATEntry(bytes, penultimate),
+			past,
+			4,
+		),
+		note: `link@${record}=${past}`,
+	}
+}
+
+// a mini link past the root entry's size: a mini stream starts in the container's spare bytes, or
+// past its chain, and the file is cut inside that mini sector half the time
+function drawMiniRound(random: () => number, source: CensusSource): CensusRound {
+	const { bytes, records } = source
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const root = records[0]
+	if (root === undefined) return { edits: [], note: 'mini:none' }
+	const rootSize = view.getUint32(root + MSG_PROP_SIZE_OFFSET, true)
+	const container = collectChainSectors(
+		bytes,
+		view.getInt32(root + MSG_PROP_START_BLOCK_OFFSET, true),
+		Math.ceil(rootSize / MSG_SECTOR_SIZE),
+	)
+	const minis = records.filter((offset) => {
+		const size = view.getUint32(offset + MSG_PROP_SIZE_OFFSET, true)
+		return (
+			offset !== root &&
+			bytes[offset + MSG_PROP_CATEGORY_OFFSET] === MSG_CATEGORY_DOCUMENT &&
+			size > 0 &&
+			size < MSG_MINI_STREAM_CUTOFF
+		)
+	})
+	const last = container.at(-1)
+	if (minis.length === 0 || last === undefined) return { edits: [], note: 'mini:none' }
+	const record = pickCensusItem(random, minis)
+	const first = Math.ceil(rootSize / MSG_MINI_SECTOR_SIZE)
+	const spare = (container.length * MSG_SECTOR_SIZE) / MSG_MINI_SECTOR_SIZE - first
+	const target = first + Math.floor(random() * Math.max(1, spare))
+	const cut =
+		(last + 1) * MSG_SECTOR_SIZE +
+		((target * MSG_MINI_SECTOR_SIZE) % MSG_SECTOR_SIZE) +
+		1 +
+		Math.floor(random() * (MSG_MINI_SECTOR_SIZE - 1))
+	const note = `mini@${record}=${target}`
+	return random() < 0.5
+		? { edits: encodeWordEdits(record + MSG_PROP_START_BLOCK_OFFSET, target, 4), note }
+		: {
+				edits: encodeWordEdits(record + MSG_PROP_START_BLOCK_OFFSET, target, 4),
+				note: `${note} cut@${cut}`,
+				cut,
+			}
+}
+
+function drawMSGRound(random: () => number, source: CensusSource): CensusRound {
+	const { bytes, records } = source
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const roll = random()
+	if (roll < 0.5 && records.length > 0) {
+		const named = records.filter((offset) =>
+			CENSUS_NAMED_RECORDS.test(readRecordName(bytes, offset)),
+		)
+		const offset = pickCensusItem(random, random() < 0.5 && named.length > 0 ? named : records)
+		const field = pickCensusItem(random, CENSUS_RECORD_FIELDS)
+		const current = view.getUint32(offset + field, true)
+		const relative = [
+			current - 1,
+			current + 1,
+			current - 8,
+			current + 8,
+			current >>> 1,
+			current & ~15,
+			current - 16,
+		]
+		const count = records.length
+		const value = pickCensusItem(random, [
+			...CENSUS_WORDS,
+			...relative,
+			...relative,
+			count - 1,
+			count,
+			count + 1,
+			Math.floor(random() * count),
+		])
+		return {
+			edits: encodeWordEdits(offset + field, value, field === 0x42 ? 1 : field === 0x40 ? 2 : 4),
+			note: `entry@${offset}+0x${field.toString(16)}=${value >>> 0}`,
+		}
+	}
+	if (roll < 0.6) {
+		const field = pickCensusItem(random, CENSUS_HEADER_FIELDS)
+		const value = pickCensusItem(random, CENSUS_WORDS)
+		return {
+			edits: encodeWordEdits(field, value, field === 0x1e || field === 0x20 ? 2 : 4),
+			note: `header+0x${field.toString(16)}=${value >>> 0}`,
+		}
+	}
+	if (roll < 0.78) {
+		const offset =
+			MSG_SECTOR_SIZE + 4 * Math.floor(random() * ((bytes.length - MSG_SECTOR_SIZE) / 4))
+		const value = pickCensusItem(random, CENSUS_WORDS)
+		return { edits: encodeWordEdits(offset, value, 4), note: `u32@${offset}=${value >>> 0}` }
+	}
+	if (roll < 0.86) {
+		const offset = Math.floor(random() * bytes.length)
+		return { edits: [[offset, Math.floor(random() * 256)]], note: `byte@${offset}` }
+	}
+	if (roll < 0.91) return drawLinkRound(random, source)
+	if (roll < 0.96) return drawMiniRound(random, source)
+	const cut = Math.floor(random() * bytes.length)
+	return { edits: [], note: `truncate@${cut}`, cut }
+}
+
+/**
+ * Mutates a `.msg` census seed in one to three rounds, each one of: a directory record field, a
+ * header field, an aligned 32-bit word, or a byte rewritten; a past-the-file link; a mini link past
+ * the root entry's size; or a cut. Returns the mutated copy, cut at the shortest cut, and its notes.
+ */
+export function mutateCensusMSG(
+	random: () => number,
+	source: CensusSource,
+): { readonly bytes: Uint8Array; readonly mutation: string } {
+	const rounds = Array.from({ length: 1 + Math.floor(random() * 3) }, () =>
+		drawMSGRound(random, source),
+	)
+	const edited = patchBytes(
+		source.bytes,
+		rounds.flatMap((round) => round.edits),
+	)
+	const cuts = rounds.flatMap((round) => (round.cut === undefined ? [] : [round.cut]))
+	return {
+		bytes: cuts.length === 0 ? edited : edited.slice(0, Math.min(...cuts)),
+		mutation: rounds.map((round) => round.note).join(' '),
+	}
+}
+
+function applyEMLRound(
+	random: () => number,
+	lines: readonly string[],
+): { readonly lines: readonly string[]; readonly note: string } {
+	const roll = random()
+	const at = Math.floor(random() * lines.length)
+	if (roll < 0.35) {
+		const line = pickCensusItem(random, CENSUS_HEADER_LINES)
+		const target = lines.findIndex(
+			(text, index) => index >= at && /^Content-|^Subject|^From/iu.test(text),
+		)
+		const index = target === -1 ? at : target
+		return {
+			lines: lines.toSpliced(index, random() < 0.5 ? 1 : 0, line),
+			note: `header@${index}:${line.slice(0, 40)}`,
+		}
+	}
+	if (roll < 0.5) {
+		return {
+			lines: lines.toSpliced(at, 0, pickCensusItem(random, CENSUS_BODY_LINES)),
+			note: `bodyline@${at}`,
+		}
+	}
+	if (roll < 0.62) return { lines: lines.toSpliced(at, 1), note: `delete@${at}` }
+	if (roll < 0.72) {
+		const count = 1 + Math.floor(random() * 50)
+		return {
+			lines: lines.toSpliced(at, 0, ...Array.from({ length: count }, () => lines[at] ?? '')),
+			note: `repeat@${at}x${count}`,
+		}
+	}
+	if (roll < 0.8) {
+		return {
+			lines: [
+				'From: wrap@example.com',
+				'Content-Type: multipart/mixed; boundary="w"',
+				'',
+				'--w',
+				'Content-Type: message/rfc822',
+				'',
+				...lines,
+				'--w--',
+			],
+			note: 'wrap',
+		}
+	}
+	if (roll < 0.95) {
+		const line = lines[at] ?? ''
+		const position = Math.floor(random() * (line.length + 1))
+		const changed = `${line.slice(0, position)}${String.fromCharCode(Math.floor(random() * 256))}${line.slice(position + 1)}`
+		return { lines: lines.toSpliced(at, 1, changed), note: `char@${at}:${position}` }
+	}
+	const length = Math.floor(random() * lines.length)
+	return { lines: lines.slice(0, length), note: `truncate@${length}` }
+}
+
+/**
+ * Mutates an `.eml` census seed, read as Latin-1 lines, in one to three rounds, each one of: a
+ * {@link CENSUS_HEADER_LINES} line written over or inserted, a {@link CENSUS_BODY_LINES} line
+ * inserted, a line deleted or repeated, the message wrapped in a `message/rfc822` part, a character
+ * replaced, or the lines cut. Returns the mutated bytes and the round notes.
+ */
+export function mutateCensusEML(
+	random: () => number,
+	source: CensusSource,
+): { readonly bytes: Uint8Array; readonly mutation: string } {
+	const mutated = Array.from({ length: 1 + Math.floor(random() * 3) }).reduce<{
+		readonly lines: readonly string[]
+		readonly notes: readonly string[]
+	}>(
+		(state) => {
+			const round = applyEMLRound(random, state.lines)
+			return { lines: round.lines, notes: [...state.notes, round.note] }
+		},
+		{ lines: Buffer.from(source.bytes).toString('latin1').split('\r\n'), notes: [] },
+	)
+	return {
+		bytes: new Uint8Array(Buffer.from(mutated.lines.join('\r\n'), 'latin1')),
+		mutation: mutated.notes.join(' '),
+	}
+}
+
+function wrapCensusView(format: CensusFormat, view: Uint8Array): MSGInput {
+	return format === 'eml' ? { bytes: view, name: 'message.eml' } : view
+}
+
+/**
+ * Draws the {@link CensusForm} a census input takes and builds the input in it, wrapping the view of
+ * an `.eml` in an `EmailInput` named `message.eml`; the `shrunk` form returns its `release`.
+ */
+export function formCensusInput(
+	random: () => number,
+	bytes: Uint8Array,
+	format: CensusFormat,
+): { readonly form: CensusForm; readonly input: MSGInput; readonly release?: () => void } {
+	const roll = random()
+	const form: CensusForm =
+		roll < 0.5
+			? 'plain'
+			: roll < 0.65
+				? 'offset'
+				: roll < 0.78
+					? 'buffer'
+					: roll < 0.86
+						? 'arraybuffer'
+						: roll < 0.91
+							? 'resized'
+							: roll < 0.96
+								? 'detached'
+								: 'shrunk'
+	if (form === 'arraybuffer') return { form, input: toArrayBuffer(bytes) }
+	const wrap = wrapCensusView.bind(undefined, format)
+	if (form === 'resized' || form === 'shrunk') {
+		const offset = form === 'resized' ? 37 : 0
+		const buffer = new ArrayBuffer(offset + bytes.length, {
+			maxByteLength: offset + bytes.length,
+		})
+		const view = new Uint8Array(buffer, offset, bytes.length)
+		view.set(bytes)
+		if (form === 'resized') {
+			buffer.resize(0)
+			return { form, input: wrap(view) }
+		}
+		return { form, input: wrap(view), release: () => buffer.resize(0) }
+	}
+	if (form === 'detached') {
+		const copy = new Uint8Array(bytes)
+		copy.buffer.transfer()
+		return { form, input: wrap(copy) }
+	}
+	return {
+		form,
+		input: wrap(
+			form === 'offset'
+				? withByteOffset(bytes, 37)
+				: form === 'buffer'
+					? Buffer.from(bytes)
+					: bytes,
+		),
+	}
+}
+
+/**
+ * Draws the census input of one seed number from the sources: a `.msg` seed six times in ten, else an
+ * `.eml` one, mutated by {@link mutateCensusMSG} or {@link mutateCensusEML}, a `parseMIMEPart` depth
+ * that is 0 nine times in ten and else one of {@link CENSUS_DEPTHS}, and a form from
+ * {@link formCensusInput}. The same seed number draws the same input on every run.
+ */
+export function drawCensusInput(sources: readonly CensusSource[], seed: number): CensusInput {
+	const random = seededRandom(seed * 2654435761)
+	const format: CensusFormat = random() < 0.6 ? 'msg' : 'eml'
+	const source = pickCensusItem(
+		random,
+		sources.filter((each) => each.format === format),
+	)
+	const mutated =
+		format === 'msg' ? mutateCensusMSG(random, source) : mutateCensusEML(random, source)
+	const depth = random() < 0.9 ? 0 : pickCensusItem(random, CENSUS_DEPTHS)
+	return {
+		seed,
+		source: source.name,
+		format,
+		mutation: mutated.mutation,
+		bytes: mutated.bytes,
+		depth,
+		...formCensusInput(random, mutated.bytes, format),
+	}
+}
+
+function describeCensusThrow(error: unknown): string {
+	if (!(error instanceof Error)) return String(error)
+	const frames = (error.stack ?? '')
+		.split('\n')
+		.slice(1, 4)
+		.map((line) => line.trim())
+		.join(' < ')
+	return `${error.name}: ${error.message.slice(0, 160)} | ${frames}`
+}
+
+function recordCensusCall(
+	input: CensusInput,
+	level: number,
+	call: string,
+	result: Result<unknown>,
+): CensusOutcome {
+	const base = { seed: input.seed, format: input.format, form: input.form, level, call }
+	if (result.success) return { ...base, verdict: 'returned', detail: '' }
+	return isMSGError(result.error)
+		? { ...base, verdict: 'refused', detail: result.error.code }
+		: { ...base, verdict: 'thrown', detail: describeCensusThrow(result.error) }
+}
+
+function collectInstanceOutcomes(
+	input: CensusInput,
+	instance: MSGInterface,
+	level: number,
+): readonly CensusOutcome[] {
+	const messages = attempt(() => instance.chain.messages)
+	const fields = attempt(() => instance.fields)
+	const listed = fields.success ? (fields.value?.attachments ?? []) : []
+	const attachments = listed
+		.slice(0, 40)
+		.map((attachment, index) => [attachment, attempt(() => instance.attachment(index))] as const)
+	const past = attempt(() => instance.attachment(listed.length))
+	const burned = attempt(() => instance.burn())
+	const shown = messages.success ? messages.value.slice(0, 20) : []
+	return [
+		recordCensusCall(input, level, 'chain', messages),
+		recordCensusCall(input, level, 'fields', fields),
+		...attachments.map(([, result]) => recordCensusCall(input, level, 'attachment(i)', result)),
+		recordCensusCall(input, level, 'attachment(past)', past),
+		recordCensusCall(input, level, 'burn', burned),
+		...shown.flatMap((message) => [
+			recordCensusCall(
+				input,
+				level,
+				'renderMessageHTML',
+				attempt(() => renderMessageHTML(message, () => 'about:blank')),
+			),
+			recordCensusCall(
+				input,
+				level,
+				'renderMessageText',
+				attempt(() => renderMessageText(message)),
+			),
+		]),
+		...attachments.flatMap(([attachment, result]) =>
+			attachment.embedded === true && result.success
+				? collectEmbeddedOutcomes(input, result.value.bytes, level + 1)
+				: [],
+		),
+	]
+}
+
+function collectEmbeddedOutcomes(
+	input: CensusInput,
+	bytes: Uint8Array,
+	level: number,
+): readonly CensusOutcome[] {
+	const constructed = attempt(() => new MSG(bytes))
+	return [
+		recordCensusCall(input, level, 'construct', constructed),
+		...(constructed.success ? collectInstanceOutcomes(input, constructed.value, level) : []),
+	]
+}
+
+/**
+ * Drives every public call on one census input and records each outcome: `new MSG` and `createMSG`
+ * on the input in its form, then, on a constructed instance, `chain`, `fields`, `attachment` at each
+ * listed index up to 40 and one past them, `burn`, and both renderers on up to 20 messages, and for an
+ * `.eml`, `parseMIMEPart` at the input's depth with `extractMessage` and `collectMessages` on its
+ * part. The bytes of each embedded attachment construct again, and every call repeats on that
+ * instance one level deeper.
+ *
+ * @remarks
+ * A `createMSG` failure records as a refusal. The `shrunk` form shrinks its buffer after both
+ * constructions and before the instance's calls.
+ */
+export function collectCensusOutcomes(input: CensusInput): readonly CensusOutcome[] {
+	const constructed = attempt(() => new MSG(input.input))
+	const created = attempt(() => {
+		const result = createMSG(input.input)
+		if (!result.success) throw result.error
+		return result.value
+	})
+	input.release?.()
+	const part =
+		input.format === 'eml' ? attempt(() => parseMIMEPart(input.bytes, input.depth)) : undefined
+	return [
+		recordCensusCall(input, 0, 'construct', constructed),
+		recordCensusCall(input, 0, 'create', created),
+		...(constructed.success ? collectInstanceOutcomes(input, constructed.value, 0) : []),
+		...(part === undefined ? [] : [recordCensusCall(input, 0, 'parseMIMEPart', part)]),
+		...(part?.success === true
+			? [
+					recordCensusCall(
+						input,
+						0,
+						'extractMessage',
+						attempt(() => extractMessage(part.value)),
+					),
+					recordCensusCall(
+						input,
+						0,
+						'collectMessages',
+						attempt(() => collectMessages(part.value)),
+					),
+				]
+			: []),
+	]
+}
+
+/** Counts the outcomes of each census call by verdict, with a row for every {@link CENSUS_CALLS} member. */
+export function tallyCensusOutcomes(
+	outcomes: readonly CensusOutcome[],
+): ReadonlyMap<string, Readonly<Record<CensusVerdict, number>>> {
+	return new Map(
+		CENSUS_CALLS.map((call) => {
+			const own = outcomes.filter((outcome) => outcome.call === call)
+			return [
+				call,
+				{
+					returned: own.filter((outcome) => outcome.verdict === 'returned').length,
+					refused: own.filter((outcome) => outcome.verdict === 'refused').length,
+					thrown: own.filter((outcome) => outcome.verdict === 'thrown').length,
+				},
+			] as const
+		}),
+	)
+}
+
+// === Volume
+
+/**
+ * Encodes `head`, then `count` units, then `tail` as UTF-8 into one buffer sized in a first pass, so
+ * an input of hundreds of megabytes builds without a list of its units.
+ */
+export function encodeRepeated(
+	head: string,
+	count: number,
+	unit: (index: number) => string,
+	tail: string,
+): Uint8Array {
+	const encoder = new TextEncoder()
+	let length = encoder.encode(head).length + encoder.encode(tail).length
+	for (let index = 0; index < count; index++) length += encoder.encode(unit(index)).length
+	const bytes = new Uint8Array(length)
+	let offset = encoder.encodeInto(head, bytes).written
+	for (let index = 0; index < count; index++) {
+		offset += encoder.encodeInto(unit(index), bytes.subarray(offset)).written
+	}
+	encoder.encodeInto(tail, bytes.subarray(offset))
+	return bytes
+}
+
+/**
+ * Builds a `.msg` file whose root holds a 32-byte property stream of zeros and one stream of the
+ * given name and bytes, through `burnCFB`.
+ */
+export function buildStreamMessage(name: string, stream: Uint8Array): Uint8Array {
+	return burnCFB([
+		{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: [1, 2] },
+		{
+			name: '__properties_version1.0',
+			category: MSG_CATEGORY_DOCUMENT,
+			length: 32,
+			provider: () => new Uint8Array(32),
+		},
+		{ name, category: MSG_CATEGORY_DOCUMENT, length: stream.length, provider: () => stream },
+	])
+}
+
+/**
+ * Builds an `LZFu` compressed RTF body that decompresses to `raw` bytes rounded up to a multiple of
+ * 17: groups of eight 17-byte dictionary references, each 2048 ring positions away from the write
+ * position, closed by the end reference whose offset is the write position (MS-OXRTFCP § 2.2.3.1).
+ */
+export function buildExpandingRTF(raw: number): Uint8Array {
+	const references = Math.ceil(raw / 17)
+	const written = references * 17
+	const end = (RTF_DICTIONARY.length + written) % 4096
+	const closing = [end >>> 4, (end & 0x0f) << 4]
+	const groups = Array.from({ length: Math.ceil(references / 8) }, (_, group) => {
+		const tokens = Math.min(8, references - group * 8)
+		return [
+			((1 << tokens) - 1) | (tokens < 8 ? 1 << tokens : 0),
+			...Array.from(Array(tokens).keys(), (token) => {
+				const position = (RTF_DICTIONARY.length + (group * 8 + token) * 17) % 4096
+				const offset = (position + 2048) % 4096
+				return [offset >>> 4, ((offset & 0x0f) << 4) | 15]
+			}).flat(),
+			...(tokens < 8 ? closing : []),
+		]
+	})
+	const content = Uint8Array.from([
+		...groups.flat(),
+		...(references % 8 === 0 ? [1, ...closing] : []),
+	])
+	return frameCompressedRTF(content, written)
+}
+
+/**
+ * Maps each volume mode the class 24 records cite to the builder of its input at `count` units, a
+ * candidate for a collection, string, or array that reaches a fixed host limit.
+ *
+ * @remarks
+ * - `eml-names` — a header block of `count` distinct header names
+ * - `eml-params` — one `Content-Type` header with `count` distinct parameter names
+ * - `eml-sections` — one parameter with `count` RFC 2231 section indexes
+ * - `eml-ids` — a `multipart/related` message of `count` parts, each with its own `Content-ID`
+ * - `eml-lines` — a header block of `count` lines `a` with no colon
+ * - `eml-word` — a subject of one Q encoded word of `count` bytes
+ * - `eml-label` — a subject of one encoded word whose label holds `count` `*`
+ * - `eml-words` — a subject of `count` one-byte encoded words
+ * - `eml-parts` — a `multipart/mixed` message of `count` one-byte parts
+ * - `eml-utf16` — a `text/plain; charset=utf-16le` body of `count` bytes `a`, each pair one U+6161
+ * - `msg-string8` — a `.msg` whose `PT_STRING8` body stream holds `count` bytes
+ * - `msg-unicode` — a `.msg` whose `PT_UNICODE` body stream holds `count` bytes
+ * - `msg-rtf` — a `.msg` whose compressed RTF expands to `count` bytes, rounded up to 17
+ * - `msg-fonts` — a `.msg` whose uncompressed RTF font table names `count` fonts
+ * - `msg-groups` — a `.msg` whose uncompressed RTF holds `count` empty groups
+ * - `msg-props` — a `.msg` whose root property stream holds `count` 16-byte records of zeros; at
+ *   134,217,728 records it is the 2,147,483,680-byte stream the integer-width reading burns
+ * - `msg-nameid` — a `.msg` whose named-property entry stream holds `count` 8-byte entries
+ */
+export const VOLUME_BUILDERS: Readonly<Record<string, (count: number) => MSGInput>> = Object.freeze(
+	{
+		'eml-names': (count: number) => ({
+			bytes: encodeRepeated(
+				'',
+				count,
+				(index) => `h${index.toString(36)}: v\r\n`,
+				'Subject: Figures\r\n\r\nBody\r\n',
+			),
+			name: 'message.eml',
+		}),
+		'eml-params': (count: number) => ({
+			bytes: encodeRepeated(
+				'Subject: Figures\r\nContent-Type: text/plain',
+				count,
+				(index) => `; p${index.toString(36)}=v`,
+				'\r\n\r\nBody\r\n',
+			),
+			name: 'message.eml',
+		}),
+		'eml-sections': (count: number) => ({
+			bytes: encodeRepeated(
+				'Subject: Figures\r\nContent-Type: text/plain',
+				count,
+				(index) => `; p*${index}=v`,
+				'\r\n\r\nBody\r\n',
+			),
+			name: 'message.eml',
+		}),
+		'eml-ids': (count: number) => ({
+			bytes: encodeRepeated(
+				'Subject: Figures\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n',
+				count,
+				(index) =>
+					`--b\r\nContent-Type: image/png\r\nContent-ID: <${index.toString(36)}>\r\n\r\nx\r\n`,
+				'--b--\r\n',
+			),
+			name: 'message.eml',
+		}),
+		'eml-lines': (count: number) => ({
+			bytes: encodeRepeated('Subject: Figures\n', count, () => 'a\n', '\nBody\n'),
+			name: 'message.eml',
+		}),
+		'eml-word': (count: number) => ({
+			bytes: encodeRepeated('Subject: =?utf-8?Q?', count, () => 'a', '?=\r\n\r\nBody\r\n'),
+			name: 'message.eml',
+		}),
+		'eml-label': (count: number) => ({
+			bytes: encodeRepeated('Subject: =?', count, () => 'a*', '?Q?a?=\r\n\r\nBody\r\n'),
+			name: 'message.eml',
+		}),
+		'eml-words': (count: number) => ({
+			bytes: encodeRepeated('Subject: ', count, () => '=?a?Q?a?=', '\r\n\r\nBody\r\n'),
+			name: 'message.eml',
+		}),
+		'eml-parts': (count: number) => ({
+			bytes: encodeRepeated(
+				'Subject: Figures\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n',
+				count,
+				() => '--b\r\n\r\nz\r\n',
+				'--b--\r\n',
+			),
+			name: 'message.eml',
+		}),
+		'eml-utf16': (count: number) => {
+			const head = asciiBytes('Content-Type: text/plain; charset=utf-16le\r\n\r\n')
+			const bytes = new Uint8Array(head.length + count).fill(0x61)
+			bytes.set(head, 0)
+			return { bytes, name: 'message.eml' }
+		},
+		'msg-string8': (count: number) =>
+			buildStreamMessage('__substg1.0_1000001E', new Uint8Array(count).fill(0x61)),
+		'msg-unicode': (count: number) =>
+			buildStreamMessage(
+				'__substg1.0_1000001F',
+				Uint8Array.from({ length: count }, (_, index) => (index % 2 === 0 ? 0x61 : 0)),
+			),
+		'msg-rtf': (count: number) =>
+			buildStreamMessage('__substg1.0_10090102', buildExpandingRTF(count)),
+		'msg-fonts': (count: number) => {
+			const text = encodeRepeated(
+				'{\\rtf1\\ansi\\fromhtml1{\\fonttbl',
+				count,
+				(index) => `{\\f${index}\\fcharset0 a;}`,
+				'}{\\*\\htmltag <p>}}',
+			)
+			return buildStreamMessage(
+				'__substg1.0_10090102',
+				frameCompressedRTF(text, text.length, RTF_UNCOMPRESSED_MAGIC),
+			)
+		},
+		'msg-groups': (count: number) => {
+			const text = encodeRepeated(
+				'{\\rtf1\\ansi\\fromhtml1',
+				count,
+				() => '{}',
+				'{\\*\\htmltag <p>}}',
+			)
+			return buildStreamMessage(
+				'__substg1.0_10090102',
+				frameCompressedRTF(text, text.length, RTF_UNCOMPRESSED_MAGIC),
+			)
+		},
+		'msg-props': (count: number) => {
+			const stream = new Uint8Array(32 + count * 16)
+			return burnCFB([
+				{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: [1] },
+				{
+					name: '__properties_version1.0',
+					category: MSG_CATEGORY_DOCUMENT,
+					length: stream.length,
+					provider: () => stream,
+				},
+			])
+		},
+		'msg-nameid': (count: number) => {
+			const stream = new Uint8Array(count * 8)
+			return burnCFB([
+				{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: [1, 2] },
+				{
+					name: '__properties_version1.0',
+					category: MSG_CATEGORY_DOCUMENT,
+					length: 32,
+					provider: () => new Uint8Array(32),
+				},
+				{
+					name: '__nameid_version1.0',
+					category: MSG_CATEGORY_DIRECTORY,
+					length: 0,
+					children: [3, 4],
+				},
+				{
+					name: '__substg1.0_00020102',
+					category: MSG_CATEGORY_DOCUMENT,
+					length: 0,
+					provider: () => new Uint8Array(0),
+				},
+				{
+					name: '__substg1.0_00030102',
+					category: MSG_CATEGORY_DOCUMENT,
+					length: stream.length,
+					provider: () => stream,
+				},
+			])
+		},
+	},
+)
+
+/**
+ * Builds the `msg-reached` directory: a `.msg` whose root storage holds `count` empty streams named
+ * by their index in base 36, so the directory tree reaches `count + 1` entries.
+ */
+export function buildReachedFile(count: number): Uint8Array {
+	return burnCFB([
+		{
+			name: 'Root Entry',
+			category: MSG_CATEGORY_ROOT,
+			length: 0,
+			children: Array.from({ length: count }, (_, index) => index + 1),
+		},
+		...Array.from({ length: count }, (_, index) => ({
+			name: index.toString(36),
+			category: MSG_CATEGORY_DOCUMENT,
+			length: 0,
+		})),
+	])
+}
+
+/**
+ * Builds the property-pair stream file: a `.msg` whose root property stream repeats
+ * `PidTagMessageFlags` (0x0E070003) in `count` 16-byte records after its 32-byte header, record `i`
+ * holding the value `i`.
+ */
+export function buildPairsFile(count: number): Uint8Array {
+	const stream = new Uint8Array(32 + count * 16)
+	const view = new DataView(stream.buffer)
+	for (let index = 0; index < count; index++) {
+		view.setUint32(32 + index * 16, 0x0e070003, true)
+		view.setUint32(32 + index * 16 + 4, 0x06, true)
+		view.setUint32(32 + index * 16 + 8, index, true)
+	}
+	return burnCFB([
+		{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0, children: [1] },
+		{
+			name: '__properties_version1.0',
+			category: MSG_CATEGORY_DOCUMENT,
+			length: stream.length,
+			provider: () => stream,
+		},
+	])
+}
+
+/** Lists the control words the RTF differential draws: font, codepage, Unicode, HTML-tag, and escape forms. */
+export const RTF_DRAW_WORDS: readonly string[] = Object.freeze([
+	'\\fromhtml1 ',
+	'\\fromtext ',
+	'\\htmlrtf ',
+	'\\htmlrtf0 ',
+	'\\htmlrtf1 ',
+	'\\f0 ',
+	'\\f1',
+	'\\f2 ',
+	'\\deff1 ',
+	'\\fcharset204 ',
+	'\\fcharset0 ',
+	'\\fcharset128 ',
+	'\\fonttbl',
+	'\\colortbl ',
+	'\\*',
+	'\\htmltag ',
+	'\\htmltag64 ',
+	'\\u8364 ',
+	'\\u-3913?',
+	'\\uc0 ',
+	'\\uc2 ',
+	'\\uc-1 ',
+	'\\par ',
+	'\\par\n',
+	'\\tab ',
+	'\\line ',
+	'\\ansicpg1251 ',
+	'\\ansicpg932 ',
+	'\\pict ',
+	'\\b ',
+	'\\\n',
+	'\\~',
+	'\\{',
+	'\\}',
+	'\\\\',
+])
+
+/** Lists the literal runs the RTF differential draws, single-byte and double-byte codepage bytes among them. */
+export const RTF_DRAW_LITERALS: readonly string[] = Object.freeze([
+	'a',
+	'b',
+	' ',
+	'\r\n',
+	'\n',
+	';',
+	'<p>',
+	'\x82',
+	'\xe9',
+	'\xcf',
+	'\x81\x40',
+])
+
+function drawRTFToken(random: () => number): string {
+	const roll = random()
+	if (roll < 0.16) return '{'
+	if (roll < 0.3) return '}'
+	if (roll < 0.62) return pickCensusItem(random, RTF_DRAW_WORDS)
+	if (roll < 0.72) {
+		const hex = '0123456789abcdefABCDEFg'
+		return `\\'${hex[Math.floor(random() * hex.length)] ?? ''}${hex[Math.floor(random() * hex.length)] ?? ''}`
+	}
+	if (roll < 0.73) return '\\'
+	if (roll < 0.735) return '{'.repeat(1020 + Math.floor(random() * 8))
+	return pickCensusItem(random, RTF_DRAW_LITERALS)
+}
+
+/**
+ * Draws the RTF document of one seed for the RTF differential: an encapsulating head most of the
+ * time, up to 120 tokens over `{`, `}`, `\`, {@link RTF_DRAW_WORDS}, `\'hh` escapes, runs of about
+ * 1024 `{`, and {@link RTF_DRAW_LITERALS}, then up to three `}`, one byte per character.
+ */
+export function drawRTFDocument(seed: number): Uint8Array {
+	const random = seededRandom(seed)
+	const head = random() < 0.85 ? '{\\rtf1\\ansi\\fromhtml1 ' : random() < 0.5 ? '{\\rtf1' : ''
+	const tokens = Array.from({ length: Math.floor(random() * 120) }, () => drawRTFToken(random))
+	const tail = random() < 0.6 ? '}'.repeat(Math.floor(random() * 4)) : ''
+	const text = `${head}${tokens.join('')}${tail}`
+	return Uint8Array.from({ length: text.length }, (_, index) => text.charCodeAt(index) & 0xff)
+}
+
+// === Bounds
+
+/**
+ * Builds an `.eml` whose header block, every byte before the blank line, holds exactly `length`
+ * bytes: one `Subject` header padded with `a`, then the body `Body`. `length` must be 11 or more.
+ */
+export function buildHeaderBlockEML(length: number): Uint8Array {
+	return new TextEncoder().encode(`Subject: ${'a'.repeat(length - 11)}\r\n\r\nBody`)
+}
+
+/**
+ * Builds an RTF document of exactly `length` bytes that encapsulates the HTML `<p>`: a
+ * `\fromhtml1` head and one HTML tag, padded with line feeds before the closing brace. `length` must
+ * be 34 or more.
+ */
+export function buildRTFDocument(length: number): Uint8Array {
+	const head = '{\\rtf1\\fromhtml1 {\\*\\htmltag <p>}'
+	return new TextEncoder().encode(`${head}${'\n'.repeat(length - head.length - 1)}}`)
+}
+
+// === Scale
+
+function buildScaleMessage(subject: string): MessageFixture {
+	return {
+		properties: [[PROPERTY_TAGS.messageCodepage, encodeFixedValue(1252)]],
+		streams: [
+			[PROPERTY_TAGS.subject, encodeUnicodeValue(subject)],
+			[PROPERTY_TAGS.body, encodeUnicodeValue(`Body of ${subject}`)],
+		],
+	}
+}
+
+function buildScaleRTF(text: string): readonly CompoundNode[] {
+	const body = new TextEncoder().encode(text)
+	return buildMessageNodes(
+		{
+			...buildScaleMessage('Root'),
+			nodes: [
+				{
+					name: '__substg1.0_10090102',
+					bytes: frameCompressedRTF(body, body.length, RTF_UNCOMPRESSED_MAGIC),
+				},
+			],
+		},
+		32,
+	)
+}
+
+/**
+ * Maps each `.msg` cost family to the builder of its file at `count` units.
+ *
+ * @remarks
+ * - `attachments` — `count` data attachments of 64 bytes
+ * - `embedded` — `count` attachments that each embed a message
+ * - `recipients` — `count` recipients
+ * - `streams` — `count` Unicode value streams on the root
+ * - `named` — `count` string-named properties in `__nameid_version1.0`, with a value stream for
+ *   each of the first 2000
+ * - `wide` — a storage of `count` streams beside `count` storages of one stream each
+ * - `bigstream` — one binary stream of `count` × 4096 bytes
+ * - `ministreams` — `count` binary streams of 48 bytes in the mini stream
+ * - `rtf` — an uncompressed RTF body of `count` HTML-tag paragraphs
+ * - `rtfLongWord` — an uncompressed RTF body with one control word of `count` × 8 letters
+ * - `rtfGroups` — an uncompressed RTF body of up to 1000 nested groups and `count` HTML tags
+ */
+export const SCALE_MSG_FAMILIES: Readonly<Record<string, (count: number) => Uint8Array>> =
+	Object.freeze({
+		attachments: (count: number) =>
+			buildMessageFile({
+				...buildScaleMessage('Root'),
+				attachments: Array.from({ length: count }, (_, index) => ({
+					properties: [[PROPERTY_TAGS.attachMethod, encodeFixedValue(1)]],
+					streams: [
+						[PROPERTY_TAGS.attachData, new Uint8Array(64).fill(index & 0xff)],
+						[PROPERTY_TAGS.fileName, encodeUnicodeValue(`figures-${index}.bin`)],
+					],
+				})),
+			}),
+		embedded: (count: number) =>
+			buildMessageFile({
+				...buildScaleMessage('Root'),
+				attachments: Array.from({ length: count }, (_, index) =>
+					embedMessage(buildScaleMessage(`Embedded ${index}`)),
+				),
+			}),
+		recipients: (count: number) =>
+			buildMessageFile({
+				...buildScaleMessage('Root'),
+				recipients: Array.from({ length: count }, (_, index) => ({
+					properties: [[PROPERTY_TAGS.recipientType, encodeFixedValue(1)]],
+					streams: [
+						[PROPERTY_TAGS.displayName, encodeUnicodeValue(`Reader ${index}`)],
+						[PROPERTY_TAGS.smtpAddress, encodeUnicodeValue(`reader${index}@example.com`)],
+					],
+				})),
+			}),
+		streams: (count: number) => {
+			const message = buildScaleMessage('Root')
+			return buildMessageFile({
+				...message,
+				streams: [
+					...(message.streams ?? []),
+					...Array.from(
+						{ length: count },
+						(_, index) =>
+							[(0x8000 + index) * 0x10000 + 0x001f, encodeUnicodeValue(`value ${index}`)] as const,
+					),
+				],
+			})
+		},
+		named: (count: number) => {
+			const message = buildScaleMessage('Root')
+			return buildMessageFile({
+				...message,
+				streams: [
+					...(message.streams ?? []),
+					...Array.from(
+						{ length: Math.min(count, 2000) },
+						(_, index) =>
+							[(0x8000 + index) * 0x10000 + 0x001f, encodeUnicodeValue(`named ${index}`)] as const,
+					),
+				],
+				nodes: [
+					buildNameStorage(
+						Array.from({ length: count }, (_, index) => ({
+							set: PSETID_APPOINTMENT,
+							name: `PropertyName${index}`,
+						})),
+					),
+				],
+			})
+		},
+		wide: (count: number) =>
+			buildCompoundFile([
+				...buildMessageNodes(buildScaleMessage('Root'), 32),
+				{
+					name: 'F0',
+					children: Array.from({ length: count }, (_, index) => ({ name: `D${index}` })),
+				},
+				...Array.from({ length: count }, (_, index) => ({
+					name: `F${index + 1}`,
+					children: [{ name: 'D' }],
+				})),
+			]),
+		bigstream: (count: number) =>
+			buildCompoundFile([
+				...buildMessageNodes(buildScaleMessage('Root'), 32),
+				{ name: '__substg1.0_10130102', bytes: new Uint8Array(4096 * count).fill(0x3c) },
+			]),
+		ministreams: (count: number) =>
+			buildCompoundFile([
+				...buildMessageNodes(buildScaleMessage('Root'), 32),
+				...Array.from({ length: count }, (_, index) => ({
+					name: `__substg1.0_${(0x8000 + index).toString(16).toUpperCase()}0102`,
+					bytes: new Uint8Array(48).fill(index & 0xff),
+				})),
+			]),
+		rtf: (count: number) =>
+			buildCompoundFile(
+				buildScaleRTF(
+					`{\\rtf1\\ansi\\fromhtml1 ${'{\\*\\htmltag64 <p>}cell\\par '.repeat(count)}}`,
+				),
+			),
+		rtfLongWord: (count: number) =>
+			buildCompoundFile(
+				buildScaleRTF(
+					`{\\rtf1\\ansi\\fromhtml1 {\\*\\htmltag64 <p>}\\${'a'.repeat(count * 8)} text\\par }`,
+				),
+			),
+		rtfGroups: (count: number) => {
+			const depth = Math.min(count, 1000)
+			return buildCompoundFile(
+				buildScaleRTF(
+					`{\\rtf1\\ansi\\fromhtml1 ${'{\\*\\htmltag64 <b>}{'.repeat(depth)}x${'}'.repeat(depth)}${'{\\*\\htmltag64 <i>}'.repeat(count)}}`,
+				),
+			)
+		},
+	})
+
+function collectSiblingTree(
+	view: DataView,
+	offsets: readonly number[],
+	root: number,
+): readonly number[] {
+	const members: number[] = []
+	const seen = new Uint8Array(offsets.length)
+	const stack = [root]
+	while (stack.length > 0) {
+		const index = stack.pop() ?? -1
+		const offset = offsets[index]
+		if (offset === undefined || seen[index] === 1) continue
+		seen[index] = 1
+		members.push(index)
+		stack.push(
+			view.getUint32(offset + MSG_PROP_PREVIOUS_PROPERTY_OFFSET, true),
+			view.getUint32(offset + MSG_PROP_NEXT_PROPERTY_OFFSET, true),
+		)
+	}
+	return members
+}
+
+// rewrites the sibling tree under the record at `parent` into one list in name order, linked
+// through `next` for the right side and through `previous`, from the last name, for the left side
+function listSiblingTree(
+	bytes: Uint8Array,
+	offsets: readonly number[],
+	parent: number,
+	side: 'left' | 'right',
+): void {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const owner = offsets[parent]
+	if (owner === undefined) return
+	const sorted = collectSiblingTree(
+		view,
+		offsets,
+		view.getUint32(owner + MSG_PROP_CHILD_PROPERTY_OFFSET, true),
+	).toSorted((left, right) =>
+		compareCFBName(
+			readRecordName(bytes, offsets[left] ?? 0),
+			readRecordName(bytes, offsets[right] ?? 0),
+		),
+	)
+	const members = side === 'left' ? sorted.toReversed() : sorted
+	const head = members[0]
+	if (head === undefined) return
+	view.setUint32(owner + MSG_PROP_CHILD_PROPERTY_OFFSET, head, true)
+	for (const [position, index] of members.entries()) {
+		const offset = offsets[index] ?? 0
+		const following = members[position + 1] ?? 0xffffffff
+		view.setUint32(
+			offset + MSG_PROP_PREVIOUS_PROPERTY_OFFSET,
+			side === 'left' ? following : 0xffffffff,
+			true,
+		)
+		view.setUint32(
+			offset + MSG_PROP_NEXT_PROPERTY_OFFSET,
+			side === 'right' ? following : 0xffffffff,
+			true,
+		)
+		// the color byte follows the category byte; a list holds black nodes alone
+		bytes[offset + MSG_PROP_CATEGORY_OFFSET + 1] = 1
+	}
+}
+
+/**
+ * Maps each pointer rule of the cost census to the patch that returns a copy of a compound file
+ * with its directory pointers rewritten.
+ *
+ * @remarks
+ * - `none` — the file as built
+ * - `rightList` — the root's children in one list through `next`, in name order
+ * - `leftList` — the root's children in one list through `previous`, from the last name
+ * - `shareChild` — every storage names the first storage's child
+ * - `innerLists` — each storage's children in one list through `next`
+ */
+export const SCALE_PATCHES: Readonly<Record<string, (bytes: Uint8Array) => Uint8Array>> =
+	Object.freeze({
+		none: (bytes: Uint8Array) => bytes,
+		rightList: (bytes: Uint8Array) => {
+			const copy = new Uint8Array(bytes)
+			listSiblingTree(copy, collectDirectoryOffsets(copy), 0, 'right')
+			return copy
+		},
+		leftList: (bytes: Uint8Array) => {
+			const copy = new Uint8Array(bytes)
+			listSiblingTree(copy, collectDirectoryOffsets(copy), 0, 'left')
+			return copy
+		},
+		shareChild: (bytes: Uint8Array) => {
+			const copy = new Uint8Array(bytes)
+			const view = new DataView(copy.buffer)
+			const storages = collectDirectoryOffsets(copy).filter(
+				(offset) =>
+					copy[offset + MSG_PROP_CATEGORY_OFFSET] === MSG_CATEGORY_DIRECTORY &&
+					view.getUint32(offset + MSG_PROP_CHILD_PROPERTY_OFFSET, true) !== 0xffffffff,
+			)
+			const first = storages[0]
+			if (first === undefined) return copy
+			const shared = view.getUint32(first + MSG_PROP_CHILD_PROPERTY_OFFSET, true)
+			for (const offset of storages)
+				view.setUint32(offset + MSG_PROP_CHILD_PROPERTY_OFFSET, shared, true)
+			return copy
+		},
+		innerLists: (bytes: Uint8Array) => {
+			const copy = new Uint8Array(bytes)
+			const offsets = collectDirectoryOffsets(copy)
+			for (const [index, offset] of offsets.entries()) {
+				if (copy[offset + MSG_PROP_CATEGORY_OFFSET] === MSG_CATEGORY_DIRECTORY) {
+					listSiblingTree(copy, offsets, index, 'right')
+				}
+			}
+			return copy
+		},
+	})
+
+/**
+ * Returns the base count of a `.msg` cost family under a pointer rule, whose 4 times is the step
+ * the bench reads: 32 for `bigstream`, 1000 for `rtf`, 4096 under a list rule, and 512 otherwise.
+ */
+export function readScaleBase(family: string, patch: string): number {
+	if (family === 'bigstream') return 32
+	if (family === 'rtf') return 1000
+	return patch === 'rightList' || patch === 'leftList' || patch === 'innerLists' ? 4096 : 512
+}
+
+/**
+ * Builds the line-feed boundary `.eml` at `count` units: a `boundary*` parameter of `count`
+ * percent-encoded line-feed and `--` runs, over a body of `count` `--` lines.
+ */
+export function buildLineFeedBoundaryEML(count: number): Uint8Array {
+	return asciiBytes(
+		`Content-Type: multipart/mixed; boundary*=utf-8''${'%0A--'.repeat(count)}Z\r\n\r\n${'--\n'.repeat(count)}`,
+	)
+}
+
+/**
+ * Drives every public call {@link collectCensusOutcomes} drives on one intact input in its plain
+ * form, and returns a description of each throw that is not an `MSGError`.
+ */
+export function driveEveryCall(input: MSGInput, format: CensusFormat): readonly string[] {
+	const bytes =
+		input instanceof Uint8Array ? input : input instanceof ArrayBuffer ? undefined : input.bytes
+	const outcomes = collectCensusOutcomes({
+		seed: 0,
+		source: 'scale',
+		format,
+		mutation: '',
+		form: 'plain',
+		bytes: bytes ?? new Uint8Array(0),
+		input,
+		depth: 0,
+	})
+	return outcomes.flatMap((outcome) =>
+		outcome.verdict === 'thrown' ? [`${outcome.call}: ${outcome.detail}`] : [],
+	)
 }

@@ -143,6 +143,7 @@ export class MSG implements MSGInterface {
 	#bigBlockTable: number[] = []
 	#fields: MSGFieldData | undefined
 	#named: ReadonlyMap<number, MSGNameIdEntry> = new Map()
+	#nameStorages: readonly MSGDirectoryEntry[] = []
 
 	/**
 	 * Creates and eagerly parses an MSG/EML instance.
@@ -226,6 +227,13 @@ export class MSG implements MSGInterface {
 			this.#properties = this.#readProperties(this.#propertyStart)
 			this.#claimSectors()
 			this.#bigBlockTable = this.#buildBigBlockTable()
+			// found once, because each embedded burn copies them and a scan per burn is quadratic
+			this.#nameStorages = (this.#properties[0]?.children ?? []).flatMap((index) => {
+				const child = this.#properties[index]
+				return child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID
+					? [child]
+					: []
+			})
 			this.#named = this.#readNamedProperties()
 
 			const fields = this.#extractFields()
@@ -1333,11 +1341,7 @@ export class MSG implements MSGInterface {
 
 	// a string-named entry maps to nothing, because only a name MSG_PIDLIDS holds keys a field
 	#readNamedProperties(): ReadonlyMap<number, MSGNameIdEntry> {
-		const storage = (this.#properties[0]?.children ?? [])
-			.map((index) => this.#properties[index])
-			.find(
-				(child) => child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID,
-			)
+		const storage = this.#nameStorages[0]
 		const streams = (storage?.children ?? []).flatMap((index) => {
 			const child = this.#properties[index]
 			return child?.category === MSG_CATEGORY_DOCUMENT && child.name.startsWith(MSG_PREFIX_DOCUMENT)
@@ -1423,14 +1427,7 @@ export class MSG implements MSGInterface {
 				}
 			})
 		// an embedded message carries no __nameid_version1.0 of its own, so a standalone burn takes the root's
-		const named = embedded
-			? (this.#properties[0]?.children ?? []).flatMap((index) => {
-					const child = this.#properties[index]
-					return child?.category === MSG_CATEGORY_DIRECTORY && child.name === MSG_PREFIX_NAMEID
-						? [child]
-						: []
-				})
-			: []
+		const named = embedded ? this.#nameStorages : []
 		const storages = [
 			...named,
 			...members.filter((child) => child.category === MSG_CATEGORY_DIRECTORY),

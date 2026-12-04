@@ -26,6 +26,7 @@ import {
 	readUTF16String,
 	decodeText,
 	HOST_MAX_STRING_LENGTH,
+	HOST_MAX_UTF16_BYTES,
 	supportsEncoding,
 	inferCharset,
 	decodeMIMEBase64,
@@ -399,14 +400,16 @@ describe('readUTF16String', () => {
 		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
 	})
 
-	it('throws MSGError RANGE for a count one unit past HOST_MAX_STRING_LENGTH', () => {
+	it('throws MSGError RANGE for a count spanning HOST_MAX_UTF16_BYTES and MALFORMED one unit under it', () => {
 		const view = new DataView(new ArrayBuffer(8))
-		const thrown = captureError(() => readUTF16String(view, 0, HOST_MAX_STRING_LENGTH + 1))
-		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
-		expect(isMSGError(thrown) && thrown.context).toEqual({
-			charCount: HOST_MAX_STRING_LENGTH + 1,
-			max: HOST_MAX_STRING_LENGTH,
+		const at = captureError(() => readUTF16String(view, 0, HOST_MAX_UTF16_BYTES / 2))
+		const under = captureError(() => readUTF16String(view, 0, HOST_MAX_UTF16_BYTES / 2 - 1))
+		expect(isMSGError(at) && at.code).toBe('RANGE')
+		expect(isMSGError(at) && at.context).toEqual({
+			byteLength: HOST_MAX_UTF16_BYTES,
+			limit: HOST_MAX_UTF16_BYTES,
 		})
+		expect(isMSGError(under) && under.code).toBe('MALFORMED')
 	})
 })
 
@@ -451,17 +454,30 @@ describe('decodeText', () => {
 		expect(decodeText(asciiBytes('xHiy').subarray(1, 3), 'windows-1252')).toBe('Hi')
 	})
 
-	it('throws MSGError RANGE one byte past HOST_MAX_STRING_LENGTH and decodes at it', () => {
-		const bytes = new Uint8Array(HOST_MAX_STRING_LENGTH + 1)
-		const thrown = captureError(() => decodeText(bytes, 'utf-8'))
+	it('throws MSGError RANGE at HOST_MAX_STRING_LENGTH bytes and decodes one byte under it in windows-1252', () => {
+		const bytes = new Uint8Array(HOST_MAX_STRING_LENGTH)
+		const thrown = captureError(() => decodeText(bytes, 'windows-1252'))
 		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
 		expect(isMSGError(thrown) && thrown.context).toEqual({
-			byteLength: HOST_MAX_STRING_LENGTH + 1,
-			max: HOST_MAX_STRING_LENGTH,
+			byteLength: HOST_MAX_STRING_LENGTH,
+			limit: HOST_MAX_STRING_LENGTH,
 		})
-		expect(decodeText(bytes.subarray(0, HOST_MAX_STRING_LENGTH), 'utf-8')?.length).toBe(
-			HOST_MAX_STRING_LENGTH,
+		expect(decodeText(bytes.subarray(0, HOST_MAX_STRING_LENGTH - 1), 'windows-1252')?.length).toBe(
+			HOST_MAX_STRING_LENGTH - 1,
 		)
+	})
+
+	it('throws MSGError RANGE at HOST_MAX_UTF16_BYTES bytes under each UTF-16 label and decodes one code unit under it', () => {
+		const bytes = new Uint8Array(HOST_MAX_UTF16_BYTES)
+		const refused = ['utf-16le', 'UTF-16BE', 'unicode'].map((label) => {
+			const thrown = captureError(() => decodeText(bytes, label))
+			return isMSGError(thrown) && thrown.code === 'RANGE' && thrown.context?.limit
+		})
+		expect(refused).toEqual([HOST_MAX_UTF16_BYTES, HOST_MAX_UTF16_BYTES, HOST_MAX_UTF16_BYTES])
+		expect(decodeText(bytes.subarray(0, HOST_MAX_UTF16_BYTES - 2), 'utf-16le')?.length).toBe(
+			HOST_MAX_UTF16_BYTES / 2 - 1,
+		)
+		expect(decodeText(bytes, 'utf-8')?.length).toBe(HOST_MAX_UTF16_BYTES)
 	})
 })
 

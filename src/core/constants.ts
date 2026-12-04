@@ -683,10 +683,22 @@ export const MIME_MAX_DEPTH = 50
  * hosts msg supports.
  *
  * @remarks
- * `decodeText` refuses more bytes than this, and `readUTF16String` more code units, before the
- * host decoder runs, because one byte can decode to one code unit.
+ * `decodeText` refuses at least this many bytes, before the host decoder runs, because one byte
+ * can decode to one code unit and the host's single-byte decoders build one code unit fewer. The
+ * UTF-16 labels and `readUTF16String` refuse from the lower {@link HOST_MAX_UTF16_BYTES}.
  */
 export const HOST_MAX_STRING_LENGTH = 536_870_888
+
+/**
+ * Holds the byte length from which the host's UTF-16 decoder refuses its input (268435456 bytes,
+ * 134217728 code units), a host limit under {@link HOST_MAX_STRING_LENGTH}.
+ *
+ * @remarks
+ * Read on Node 22.23.4, where the `utf-16le` and `utf-16be` decoders throw a `TypeError` for an
+ * input of this many bytes or more and decode one code unit fewer. `readUTF16String`, and
+ * `decodeText` under a UTF-16 label, refuse at least this many bytes before the host decoder runs.
+ */
+export const HOST_MAX_UTF16_BYTES = 268_435_456
 
 /**
  * Caps the byte length `parseMIMEPart` accepts at {@link HOST_MAX_STRING_LENGTH} (536870888).
