@@ -732,8 +732,8 @@ export const MIME_MAX_HEADER_BYTES = 16_777_216
  * @remarks
  * The `html` body, or the `text` body when the `html` body is empty, past this length is refused
  * with code `RANGE` before `@orkestrel/html` runs. The figure is the Q25 ruling's fallback, taken
- * because the step from the primary figure to 4 times it read over its bar on `@orkestrel/html`
- * 0.0.22.
+ * because the step from this figure to the primary figure, 4 times it, read over its bar on
+ * `@orkestrel/html` 0.0.22.
  */
 export const HTML_MAX_LENGTH = 4_194_304
 
@@ -743,6 +743,6 @@ export const HTML_MAX_LENGTH = 4_194_304
  * @remarks
  * Every element, comment, and doctype opens with one `<`, so the count bounds the containers
  * `@orkestrel/html` 0.0.22 holds per pass. The figure is the Q25 ruling's fallback, taken because
- * the step from the primary figure to 4 times it read over its bar on that release.
+ * the step from this figure to the primary figure, 4 times it, read over its bar on that release.
  */
 export const HTML_MAX_OPENERS = 262_144

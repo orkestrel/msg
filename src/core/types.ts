@@ -368,7 +368,8 @@ export interface MIMEDelimiter {
  *   group, or a `\*` group whose destination word has yet to name its destination
  * - `hidden` — true while `\htmlrtf` hides the group's text; false otherwise
  * - `font` — the font number the group selects, or `undefined` when it selects none
- * - `uc` — the count of fallback characters that follow each `\u` unit
+ * - `uc` — mirrors the RTF `\ucN` control word: the count of fallback characters that follow each
+ *   `\u` unit
  * - `parent` — the frame of the enclosing group, or `undefined` for the outermost group
  */
 export interface RTFFrame {
