@@ -305,7 +305,10 @@ None recorded.
   - Closure check `review24f` (`tmp/units/review24f-brief.md`, the review24d reviewer): claims 1, 3, and 4 CONFIRMED, and the guide fence entries follow the fence convention; `VERDICT: FAIL O1, O2`. O1: `test:src` red on the `decompressRTF` row at line 1004, a 5,000 ms timeout. O2: the `requireMIMEHeaderLength` `@example` read `// returns`. The Orchestrator wrote `// undefined` in the `@example` and in the guide fence.
   - Consultation Q35 and Q36 (`tmp/units/q35-fable-brief.md`, `tmp/units/q35-fable-report.md`, Claude Fable 5.2). Q36: the row's 5.6 s is the fixture's `computeRTFCRC` over 8,388,609 zero bytes, never `decompressRTF`, which refuses the body after its header read; a `MELA` frame with its `COMPTYPE` rewritten is the same bytes. Adopted: the row reads 11 to 12 ms, and the `MELA` cap mutant survives, which enters § Deferrals (`tmp/lane/orch-q36.journal`). The user's instruction of 2026-12-04 keeps Fable for design decisions and leaves small rulings to the Orchestrator.
   - Folded with oxfmt, oxlint, `check`, `test:src` (842), `test:setup` (151), `test:guides`, and `scaffold surface` exit 0 (`tmp/lane/orch-uz24f.journal`, `tmp/lane/orch-q36.journal`).
-- Next action: the release commit and the release chain for 0.0.24, then the user's permission and one-time code.
+  - Release commit 16c673d. `steps.js` in a fresh clone at 16c673d exits 0 (`tmp/units/steps-0024b/result.json`), and its pack's sha1 is `c0eea868…` (`tmp/packs/rel24/`).
+- Released 0.0.24 on 2026-12-04. The first upload returned `E404` on `PUT` because the npm session had lapsed; the user approved one `npm login`, and `window.js --publish` on one code accepted msg 0.0.24 and html 0.0.23 (`tmp/units/publish--orkestrel-msg.log`). `window.js --confirm --wait 600` read the msg tarball served after the default wait ran out, and the registry's shasum equals the pack's. The user approved the push: c573fdb on `ccr-17246cb7-jc02le`.
+  - Process: the Orchestrator asked for the one-time code before reading `whoami`, which the publish skill's window reference orders first.
+- Next action: none for 0.0.24; each § Deferrals row reopens on its trigger.
 
 ## Sequence
 
