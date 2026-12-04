@@ -309,7 +309,8 @@ None recorded.
   - Process: the Orchestrator asked for the one-time code before reading `whoami`, which the publish skill's window reference orders first.
 - msg 0.0.25, by the user's instruction of 2026-12-04 to move msg onto html 0.0.23 with every `@orkestrel` dependency at its registry version, in a bounded pass. Every other `@orkestrel` pin reads its registry version, so one install moves `@orkestrel/html` to `^0.0.23`. Its § Deferrals triggers fired: the pin row closes, the caller-document row states html 0.0.23's answer, and the step row carries the html 0.0.22-against-0.0.23 reading at the figures, which keeps both figures. The `HTML_MAX_OPENERS` remark names no html version for the containers html holds per pass. The catalog lists no package that depends on msg.
   - On the pin, `format:check`, `lint:check`, `check`, `build`, `npm test` (`test:src` 842, `test:policy` 188 with 1 skipped, `test:config` 667 with 16 skipped, `test:setup` 151, `test:guides` 34), and `test:distribution` (13) exit 0 (`tmp/lane/up25-*.journal`).
-- Next action: the release commit for 0.0.25 and the fresh-clone release chain, then the user's one-time code.
+- Released 0.0.25 on 2026-12-04 from release commit 5bca3e4. `steps.js` in a fresh clone at 5bca3e4 exits 0 with nothing omitted (`tmp/units/steps-0025/result.json`), and its pack's sha1 is `c9b8c7d5…` (`tmp/packs/orkestrel-msg-0.0.25.tgz`). `window.js --publish` accepted the upload on the user's code and confirmed the tarball served (`tmp/units/publish--orkestrel-msg.log`); the registry's shasum equals the pack's, and its dependencies read `@orkestrel/html` `^0.0.23`, `@orkestrel/codec` `^0.0.16`, and `@orkestrel/contract` `^0.0.28`.
+- Next action: none for 0.0.25; each § Deferrals row reopens on its trigger.
 
 ## Sequence
 
