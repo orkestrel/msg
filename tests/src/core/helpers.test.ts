@@ -27,6 +27,7 @@ import {
 	decodeText,
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
+	MIME_MAX_HEADER_BYTES,
 	HTML_MAX_LENGTH,
 	HTML_MAX_OPENERS,
 	supportsEncoding,
@@ -58,7 +59,12 @@ import {
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, DELIMITER_SCANS } from '../../setup.js'
-import { buildCompressedRTF, frameCompressedRTF, readFixture } from '../../setupServer.js'
+import {
+	BOUND_BUDGET,
+	buildCompressedRTF,
+	frameCompressedRTF,
+	readFixture,
+} from '../../setupServer.js'
 
 // helpers.ts is the root-level exported utility surface for @src/core — the pure
 // leaves `.claude/rules/architecture.md` § Functions and orchestration places there,
@@ -1282,9 +1288,43 @@ describe('extractMIMEHeaders', () => {
 	it('returns an empty map for empty text', () => {
 		expect(extractMIMEHeaders('').size).toBe(0)
 	})
+
+	it(
+		'reads text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = extractMIMEHeaders(`s: ${'a'.repeat(MIME_MAX_HEADER_BYTES - 3)}`)
+			const past = captureError(() =>
+				extractMIMEHeaders(`s: ${'a'.repeat(MIME_MAX_HEADER_BYTES - 2)}`),
+			)
+
+			expect(at.get('s')?.value.length).toBe(MIME_MAX_HEADER_BYTES - 3)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('extractMIMEHeader', () => {
+	it(
+		'reads text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = extractMIMEHeader('a'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() => extractMIMEHeader('a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+
+			expect(at.value.length).toBe(MIME_MAX_HEADER_BYTES)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
+
 	it.each(PARAMETER_RULES)('extracts the filename parameter as it %s', (_title, text, expected) => {
 		expect(extractMIMEHeader(text).params.get('filename')).toBe(expected)
 	})
@@ -1352,6 +1392,22 @@ describe('scanSeparators', () => {
 			expect(scanSeparators(text, separators)).toEqual(expected)
 		},
 	)
+
+	it(
+		'scans text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = scanSeparators(`${'a'.repeat(MIME_MAX_HEADER_BYTES - 1)};`, ';')
+			const past = captureError(() => scanSeparators('a'.repeat(MIME_MAX_HEADER_BYTES + 1), ';'))
+
+			expect(at).toEqual([MIME_MAX_HEADER_BYTES - 1])
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('scanDelimiters', () => {
@@ -1377,6 +1433,22 @@ describe('removeComments', () => {
 	])('reads %j as %j', (text, expected) => {
 		expect(removeComments(text)).toBe(expected)
 	})
+
+	it(
+		'reads text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = removeComments('a'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() => removeComments('a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+
+			expect(at.length).toBe(MIME_MAX_HEADER_BYTES)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('unquoteText', () => {
@@ -1393,6 +1465,22 @@ describe('unquoteText', () => {
 	])('reads %j as %j', (text, expected) => {
 		expect(unquoteText(text)).toBe(expected)
 	})
+
+	it(
+		'reads text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = unquoteText('a'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() => unquoteText('a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+
+			expect(at.length).toBe(MIME_MAX_HEADER_BYTES)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('decodePercentEncoding', () => {
@@ -1415,6 +1503,22 @@ describe('decodePercentEncoding', () => {
 })
 
 describe('extractAddresses', () => {
+	it(
+		'reads text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = extractAddresses('a'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() => extractAddresses('a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+
+			expect(at).toHaveLength(1)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
+
 	it.each(ADDRESS_RULES)('extracts an address list as it %s', (_title, value, expected) => {
 		expect(extractAddresses(value)).toEqual(expected)
 	})
@@ -1564,6 +1668,22 @@ describe('decodeMIMEWords', () => {
 	it('decodes a long run of adjacent words as one run', () => {
 		expect(decodeMIMEWords('=?a?Q?b?= '.repeat(10_000))).toBe(`${'b'.repeat(10_000)} `)
 	})
+
+	it(
+		'decodes text of MIME_MAX_HEADER_BYTES code units and throws MSGError RANGE for one more',
+		{ timeout: BOUND_BUDGET },
+		() => {
+			const at = decodeMIMEWords('a'.repeat(MIME_MAX_HEADER_BYTES))
+			const past = captureError(() => decodeMIMEWords('a'.repeat(MIME_MAX_HEADER_BYTES + 1)))
+
+			expect(at.length).toBe(MIME_MAX_HEADER_BYTES)
+			expect(isMSGError(past) && past.code).toBe('RANGE')
+			expect(isMSGError(past) && past.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
 })
 
 describe('formatEmailAddress', () => {

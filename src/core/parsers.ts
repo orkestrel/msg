@@ -35,7 +35,7 @@ import {
  * @param value - A URL, such as an `img` element's `src` value
  * @returns The id, compared exactly against `EmailAttachment.id`, or `undefined`
  * @throws {@link MSGError} with code `RANGE` when the id's percent-decoded bytes are strict UTF-8
- * and number more than `HOST_MAX_STRING_LENGTH`, before the host decoder runs
+ * and number at least `HOST_MAX_STRING_LENGTH`, before the host decoder runs
  *
  * @example
  * ```ts

@@ -1698,6 +1698,9 @@ export const CENSUS_REFUSALS: readonly string[] = Object.freeze([
  */
 export const CENSUS_SEEDS = 20_000
 
+/** Sets the time a proof that builds and decodes inputs of hundreds of megabytes may take, in milliseconds. */
+export const BOUND_BUDGET = 120_000
+
 /** Counts the seeds one census block draws, so each block runs inside the default test budget. */
 export const CENSUS_BLOCK_SEEDS = 1_000
 
@@ -1866,27 +1869,29 @@ export function collectFATSectors(bytes: Uint8Array): readonly number[] {
 		view.getInt32(MSG_HEADER_BAT_COUNT_OFFSET, true),
 		Math.floor(bytes.length / MSG_SECTOR_SIZE),
 	)
-	const sectors: number[] = []
-	for (let slot = 0; slot < 109 && sectors.length < count; slot++) {
-		sectors.push(view.getInt32(MSG_HEADER_BAT_START_OFFSET + 4 * slot, true))
+	const header = Array.from({ length: Math.max(0, Math.min(109, count)) }, (_, slot) =>
+		view.getInt32(MSG_HEADER_BAT_START_OFFSET + 4 * slot, true),
+	)
+	// One record per DIFAT sector walked, carrying the FAT sectors listed so far.
+	const steps: Array<{
+		readonly next: number
+		readonly sectors: readonly number[]
+		readonly total: number
+	}> = []
+	while (steps.length < count) {
+		const difat = steps.at(-1)?.next ?? view.getInt32(MSG_HEADER_XBAT_START_OFFSET, true)
+		const total = steps.at(-1)?.total ?? header.length
+		if (difat < 0 || total >= count || (difat + 2) * MSG_SECTOR_SIZE > bytes.length) break
+		const sectors = Array.from({ length: Math.min(perSector, count - total) }, (_, slot) =>
+			view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * slot, true),
+		)
+		steps.push({
+			next: view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * perSector, true),
+			sectors,
+			total: total + sectors.length,
+		})
 	}
-	for (
-		let difat = view.getInt32(MSG_HEADER_XBAT_START_OFFSET, true);
-		difat >= 0 && sectors.length < count && (difat + 2) * MSG_SECTOR_SIZE <= bytes.length;
-		difat = view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * perSector, true)
-	) {
-		for (let slot = 0; slot < perSector && sectors.length < count; slot++) {
-			sectors.push(view.getInt32((difat + 1) * MSG_SECTOR_SIZE + 4 * slot, true))
-		}
-	}
-	return sectors
-}
-
-function readFATLink(view: DataView, fat: readonly number[], sector: number): number {
-	const table = fat[Math.floor(sector / (MSG_SECTOR_SIZE / 4))]
-	const offset =
-		table === undefined ? -1 : (table + 1) * MSG_SECTOR_SIZE + 4 * (sector % (MSG_SECTOR_SIZE / 4))
-	return offset >= 0 && offset + 4 <= view.byteLength ? view.getInt32(offset, true) : -2
+	return [...header, ...steps.flatMap((step) => step.sectors)]
 }
 
 /**
@@ -1900,15 +1905,21 @@ export function collectChainSectors(
 ): readonly number[] {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 	const fat = collectFATSectors(bytes)
-	const sectors: number[] = []
-	for (
-		let sector = start;
-		sector >= 0 && sectors.length < limit;
-		sector = readFATLink(view, fat, sector)
-	) {
-		sectors.push(sector)
+	const perTable = MSG_SECTOR_SIZE / 4
+	// One record per sector walked, carrying the link the FAT holds for it.
+	const steps: Array<{ readonly sector: number; readonly next: number }> = []
+	while (steps.length < limit) {
+		const sector = steps.at(-1)?.next ?? start
+		if (sector < 0) break
+		const table = fat[Math.floor(sector / perTable)]
+		const offset =
+			table === undefined ? -1 : (table + 1) * MSG_SECTOR_SIZE + 4 * (sector % perTable)
+		steps.push({
+			sector,
+			next: offset >= 0 && offset + 4 <= view.byteLength ? view.getInt32(offset, true) : -2,
+		})
 	}
-	return sectors
+	return steps.map((step) => step.sector)
 }
 
 /**

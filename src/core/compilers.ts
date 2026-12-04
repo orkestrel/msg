@@ -24,7 +24,7 @@ import { messageToHTML, rewriteImageSources, scanContentIds } from './helpers.js
  * @throws {@link MSGError} with code `RANGE` when the projected body passes the bounds
  * {@link messageToHTML} refuses, {@link HTML_MAX_LENGTH} code units or {@link HTML_MAX_OPENERS}
  * `<` characters, or when an `img` `src` names a `cid:` id whose percent-decoded bytes are strict
- * UTF-8 and number more than `HOST_MAX_STRING_LENGTH`
+ * UTF-8 and number at least `HOST_MAX_STRING_LENGTH`
  *
  * @example
  * ```ts

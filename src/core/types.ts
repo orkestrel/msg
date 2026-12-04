@@ -360,6 +360,26 @@ export interface MIMEDelimiter {
 }
 
 /**
+ * Represents the state an open RTF group restores at its closing brace, linked to the state of the
+ * group around it.
+ *
+ * @remarks
+ * - `destination` — where the group's text goes: the body, the font table, an HTML tag, a skipped
+ *   group, or a `\*` group whose destination word has yet to name its destination
+ * - `hidden` — true while `\htmlrtf` hides the group's text; false otherwise
+ * - `font` — the font number the group selects, or `undefined` when it selects none
+ * - `uc` — the count of fallback characters that follow each `\u` unit
+ * - `parent` — the frame of the enclosing group, or `undefined` for the outermost group
+ */
+export interface RTFFrame {
+	readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
+	readonly hidden: boolean
+	readonly font: number | undefined
+	readonly uc: number
+	readonly parent: RTFFrame | undefined
+}
+
+/**
  * Represents an attachment extracted from an email message.
  *
  * @remarks

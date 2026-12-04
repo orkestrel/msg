@@ -8,6 +8,7 @@ import {
 	FALLBACK_ATTACHMENT_NAME,
 	isMSGError,
 	isMSGFile,
+	MIME_MAX_HEADER_BYTES,
 	MSG,
 	MSG_BURNER_NAME_MAX,
 	MSG_BURNER_ROOT_CLSID,
@@ -684,6 +685,26 @@ describe('burnCFB — allocation boundaries (round-trip)', () => {
 })
 
 describe('extractMessage', () => {
+	it('throws MSGError RANGE for a caller-built part whose subject holds one code unit past MIME_MAX_HEADER_BYTES', () => {
+		const subject = {
+			value: 'a'.repeat(MIME_MAX_HEADER_BYTES + 1),
+			params: new Map<string, string>(),
+		}
+		const thrown = captureError(() =>
+			extractMessage({
+				headers: new Map([['subject', subject]]),
+				body: new Uint8Array(),
+				parts: [],
+			}),
+		)
+
+		expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+		expect(isMSGError(thrown) && thrown.context).toEqual({
+			length: MIME_MAX_HEADER_BYTES + 1,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	})
+
 	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
 		const raw = buildEml(
 			[

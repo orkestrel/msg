@@ -1,5 +1,5 @@
 import type { HTMLDocument } from '@orkestrel/html'
-import type { EmailFormat, EmailMessage, MIMEDelimiter, MIMEHeader } from './types.js'
+import type { EmailFormat, EmailMessage, MIMEDelimiter, MIMEHeader, RTFFrame } from './types.js'
 import { isUTF8 } from '@orkestrel/codec'
 import { attempt, isSafeInteger } from '@orkestrel/contract'
 import {
@@ -21,6 +21,7 @@ import {
 	HTML_MAX_OPENERS,
 	MIME_BASE64_VALUES,
 	MIME_EXTENSIONS,
+	MIME_MAX_HEADER_BYTES,
 	MIME_PARAMETER_HEADERS,
 	MIME_WORD_PARAMETERS,
 	MSG_EXTENSIONS,
@@ -344,14 +345,6 @@ export function decompressRTF(bytes: Uint8Array): Uint8Array | undefined {
  * ```
  */
 export function extractRTFHTML(rtf: Uint8Array): string | undefined {
-	// The state an open group restores at its `}`, linked to the state of the group around it.
-	type Frame = {
-		readonly destination: 'body' | 'fonts' | 'tag' | 'skip' | 'pending'
-		readonly hidden: boolean
-		readonly font: number | undefined
-		readonly uc: number
-		readonly parent: Frame | undefined
-	}
 	if (rtf.length > RTF_MAX_BYTES) return undefined
 	// Each byte reads as one character, so a control word's name is a slice of this text.
 	const source = decodeText(rtf, 'windows-1252') ?? ''
@@ -368,12 +361,12 @@ export function extractRTFHTML(rtf: Uint8Array): string | undefined {
 	let tokens = 0
 	let html = false
 	let ansi = 1252
-	let destination: Frame['destination'] = 'body'
+	let destination: RTFFrame['destination'] = 'body'
 	let hidden = false
 	let font: number | undefined = undefined
 	let uc = 1
 	// A popped frame is unreferenced, so the reader holds only the frames of the open groups.
-	let frame: Frame | undefined = undefined
+	let frame: RTFFrame | undefined = undefined
 	let depth = 0
 	let skip = 0
 	let codepages: ReadonlyMap<number, number> | undefined = undefined
@@ -916,6 +909,8 @@ export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIM
  * @param text - Structured header text, such as a `Content-Type` value or an address list
  * @param separators - The characters to report, such as `';'` or `',:;'`
  * @returns The offsets of the reported characters, in ascending order
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -923,6 +918,12 @@ export function scanDelimiters(body: Uint8Array, boundary: string): readonly MIM
  * ```
  */
 export function scanSeparators(text: string, separators: string): readonly number[] {
+	if (text.length > MIME_MAX_HEADER_BYTES) {
+		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
+			length: text.length,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	}
 	const marks = new Uint8Array(text.length)
 	let quoted = false
 	let escaped = false
@@ -965,6 +966,8 @@ export function scanSeparators(text: string, separators: string): readonly numbe
  *
  * @param text - Structured header text
  * @returns The text without its comments
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -997,6 +1000,8 @@ export function removeComments(text: string): string {
  *
  * @param text - Structured header text
  * @returns The text with its quoted strings unquoted
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -1074,8 +1079,8 @@ export function decodePercentEncoding(text: string): Uint8Array {
  *
  * @param text - The header value, without its name
  * @returns The value and its parameter map, keyed by lowercase name
- * @throws {@link MSGError} with code `RANGE` when a parameter value decodes from more than
- * {@link HOST_MAX_STRING_LENGTH} bytes
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -1175,8 +1180,8 @@ export function extractMIMEHeader(text: string): MIMEHeader {
  *
  * @param text - The header block, lines separated by CRLF or LF
  * @returns The header map
- * @throws {@link MSGError} with code `RANGE` when a parameter value of a field
- * {@link MIME_PARAMETER_HEADERS} lists decodes from more than {@link HOST_MAX_STRING_LENGTH} bytes
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -1186,6 +1191,12 @@ export function extractMIMEHeader(text: string): MIMEHeader {
  * ```
  */
 export function extractMIMEHeaders(text: string): ReadonlyMap<string, MIMEHeader> {
+	if (text.length > MIME_MAX_HEADER_BYTES) {
+		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
+			length: text.length,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	}
 	const fields = text
 		.replace(/\r?\n(?=[ \t])/g, '')
 		.split(/\r?\n/)
@@ -1242,8 +1253,9 @@ export function decodeMIMEEncoding(body: Uint8Array, encoding: string): Uint8Arr
  * @param encoding - The `Content-Transfer-Encoding` value, case-insensitive
  * @param charset - The part's `charset` parameter, or `undefined` when it carries none
  * @returns The decoded text, with the line endings the body carries
- * @throws {@link MSGError} with code `RANGE` when the transfer-decoded bytes number more than
- * {@link HOST_MAX_STRING_LENGTH}, before the host decoder runs
+ * @throws {@link MSGError} with code `RANGE` when the transfer-decoded bytes number at least
+ * {@link HOST_MAX_STRING_LENGTH}, or at least {@link HOST_MAX_UTF16_BYTES} under a UTF-16 label,
+ * before the host decoder runs
  *
  * @example
  * ```ts
@@ -1281,8 +1293,8 @@ export function decodeMIMEText(
  *
  * @param text - Header value string potentially containing encoded words
  * @returns Decoded string
- * @throws {@link MSGError} with code `RANGE` when the decoded bytes of one run of adjacent words
- * that share a charset number more than {@link HOST_MAX_STRING_LENGTH}
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `text` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -1290,6 +1302,12 @@ export function decodeMIMEText(
  * ```
  */
 export function decodeMIMEWords(text: string): string {
+	if (text.length > MIME_MAX_HEADER_BYTES) {
+		throw new MSGError('RANGE', 'Header text exceeds the longest header block the parser reads', {
+			length: text.length,
+			max: MIME_MAX_HEADER_BYTES,
+		})
+	}
 	const words = Array.from(text.matchAll(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g), (match) => {
 		const [whole, label = '', form = '', encoded = ''] = match
 		const base64 = form.toUpperCase() === 'B'
@@ -1360,8 +1378,8 @@ export function formatEmailAddress(name: string | undefined, email: string | und
  *
  * @param value - The address list, such as a `To` header value
  * @returns One rendered entry per mailbox, in list order
- * @throws {@link MSGError} with code `RANGE` when a display name's encoded words decode from more
- * than {@link HOST_MAX_STRING_LENGTH} bytes, or a mailbox would format past that many code units
+ * @throws {@link MSGError} with code `RANGE` and context `{ length, max }` when `value` holds more
+ * than {@link MIME_MAX_HEADER_BYTES} code units, before any other work
  *
  * @example
  * ```ts
@@ -1492,7 +1510,7 @@ export function messageToHTML(message: EmailMessage): HTMLDocument {
  * @param document - The document to scan, such as the one {@link messageToHTML} returns
  * @returns The referenced ids, in document order
  * @throws {@link MSGError} with code `RANGE` when an `img` `src` names a `cid:` id whose
- * percent-decoded bytes are strict UTF-8 and number more than {@link HOST_MAX_STRING_LENGTH}
+ * percent-decoded bytes are strict UTF-8 and number at least {@link HOST_MAX_STRING_LENGTH}
  *
  * @example
  * ```ts

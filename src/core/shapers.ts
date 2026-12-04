@@ -432,8 +432,8 @@ export function burnCFB(entries: readonly MSGBurnerEntry[]): Uint8Array {
  * @param reader - A parsed MSG source exposing field data and attachment access
  * @returns Structured EmailMessage
  * @throws {@link MSGError} with code `RANGE` when a sender or recipient name and address would
- * format past `HOST_MAX_STRING_LENGTH` code units, or a binary `PidTagHtml` body holds more than
- * that many bytes
+ * format past `HOST_MAX_STRING_LENGTH` code units, or a binary `PidTagHtml` body holds at least
+ * `HOST_MAX_STRING_LENGTH` bytes, or at least `HOST_MAX_UTF16_BYTES` bytes under a UTF-16 label
  */
 export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage {
 	const fields = reader.parse()
@@ -508,9 +508,10 @@ export function extractMessageFromMSG(reader: MSGSourceInterface): EmailMessage 
  *
  * @param part - Root MIMEPart from parseMIMEPart
  * @returns Structured EmailMessage
- * @throws {@link MSGError} with code `RANGE` when a body or a header value decodes from more than
- * `HOST_MAX_STRING_LENGTH` bytes, or a mailbox would format past that many code units, which no
- * tree `parseMIMEPart` returns reaches
+ * @throws {@link MSGError} with code `RANGE` when a body or a header value decodes from at least
+ * `HOST_MAX_STRING_LENGTH` bytes, or at least `HOST_MAX_UTF16_BYTES` bytes under a UTF-16 label, or
+ * a mailbox would format past `HOST_MAX_STRING_LENGTH` code units, or a header value holds more
+ * than `MIME_MAX_HEADER_BYTES` code units
  *
  * @example
  * ```ts

@@ -1,8 +1,7 @@
-import type { EmailAttachment, EmailMessage } from '@src/core'
-import type { CensusOutcome } from '../../setupServer.js'
+import type { EmailAttachment } from '@src/core'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
@@ -22,6 +21,7 @@ import {
 	CENSUS_CALLS,
 	CENSUS_REFUSALS,
 	CENSUS_SEEDS,
+	BOUND_BUDGET,
 	VOLUME_BUILDERS,
 	WORKSPACE_ROOT,
 	buildCensusMessage,
@@ -42,21 +42,12 @@ const RELATED = new Uint8Array(
 )
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
-// Builds and decodes inputs of hundreds of megabytes; sized from a full contended run.
-const BOUND_BUDGET = 120_000
-
 describe('HTML projection of a parsed multipart/related message', () => {
-	// parsed in a hook, so a constructor that throws fails these cases and leaves the file collected
-	const messages: EmailMessage[] = []
-
-	beforeAll(() => {
-		messages.push(requireValue(new MSG({ bytes: RELATED, name: 'related.eml' }).chain.messages[0]))
-	})
-
 	it('renders the cid image through the handler and drops every unreferenced src', () => {
+		const message = requireValue(new MSG({ bytes: RELATED, name: 'related.eml' }).chain.messages[0])
 		const recorder = createRecorder<readonly [EmailAttachment]>()
 
-		const html = renderMessageHTML(requireValue(messages[0]), (attachment) => {
+		const html = renderMessageHTML(message, (attachment) => {
 			recorder.handler(attachment)
 			return `blob:https://app.example.test/${attachment.name}`
 		})
@@ -71,62 +62,66 @@ describe('HTML projection of a parsed multipart/related message', () => {
 	})
 
 	it('renders no src without a handler', () => {
-		expect(renderMessageHTML(requireValue(messages[0]))).toBe(
+		const message = requireValue(new MSG({ bytes: RELATED, name: 'related.eml' }).chain.messages[0])
+
+		expect(renderMessageHTML(message)).toBe(
 			'<p>Hello team,</p><p>The revenue chart follows.</p><img alt="Revenue chart" width="600"><img width="1" height="1" alt=""><p>Regards,<br>Ada</p>',
 		)
 	})
 
 	it('renders the body text without title, style, or script content', () => {
-		expect(renderMessageText(requireValue(messages[0]))).toBe(
+		const message = requireValue(new MSG({ bytes: RELATED, name: 'related.eml' }).chain.messages[0])
+
+		expect(renderMessageText(message)).toBe(
 			'Hello team,\nThe revenue chart follows.\nRegards,\nAda',
 		)
 	})
 })
 
-describe.for(
-	Array.from({ length: Math.ceil(CENSUS_SEEDS / CENSUS_BLOCK_SEEDS) }, (_, block) => ({
-		first: block * CENSUS_BLOCK_SEEDS + 1,
-		last: Math.min(CENSUS_SEEDS, (block + 1) * CENSUS_BLOCK_SEEDS),
-	})),
-)('untrusted-input census over seeds $first to $last', ({ first, last }) => {
-	const outcomes: CensusOutcome[] = []
+describe('untrusted-input census', () => {
+	it.for(
+		Array.from({ length: Math.ceil(CENSUS_SEEDS / CENSUS_BLOCK_SEEDS) }, (_, block) => ({
+			first: block * CENSUS_BLOCK_SEEDS + 1,
+			last: Math.min(CENSUS_SEEDS, (block + 1) * CENSUS_BLOCK_SEEDS),
+		})),
+	)(
+		'refuses every malformed input with MSGError, returns from burn and every listed attachment, and returns and refuses through every public call over seeds $first to $last',
+		({ first, last }) => {
+			const sources = collectCensusSources()
+			const outcomes = Array.from(
+				{ length: last - first + 1 },
+				(_, offset) => first + offset,
+			).flatMap((seed) => collectCensusOutcomes(drawCensusInput(sources, seed)))
+			const tally = tallyCensusOutcomes(outcomes)
 
-	beforeAll(() => {
-		const sources = collectCensusSources()
-		for (let seed = first; seed <= last; seed++) {
-			outcomes.push(...collectCensusOutcomes(drawCensusInput(sources, seed)))
-		}
-	})
-
-	it('refuses every malformed input with MSGError and throws nothing else', () => {
-		expect(outcomes.filter((outcome) => outcome.verdict === 'thrown').slice(0, 5)).toStrictEqual([])
-	})
-
-	it('returns from burn and every listed attachment on each constructed .msg instance', () => {
-		expect(
-			outcomes
-				.filter(
-					(outcome) =>
-						outcome.format === 'msg' &&
-						outcome.form !== 'shrunk' &&
-						(outcome.call === 'burn' || outcome.call === 'attachment(i)') &&
-						outcome.verdict !== 'returned',
+			expect
+				.soft(outcomes.filter((outcome) => outcome.verdict === 'thrown').slice(0, 5))
+				.toStrictEqual([])
+			expect
+				.soft(
+					outcomes
+						.filter(
+							(outcome) =>
+								outcome.format === 'msg' &&
+								outcome.form !== 'shrunk' &&
+								(outcome.call === 'burn' || outcome.call === 'attachment(i)') &&
+								outcome.verdict !== 'returned',
+						)
+						.slice(0, 5),
 				)
-				.slice(0, 5),
-		).toStrictEqual([])
-	})
-
-	it('returns and refuses through every public call', () => {
-		const tally = tallyCensusOutcomes(outcomes)
-		expect(
-			CENSUS_CALLS.filter(
-				(call) => call !== 'attachment(past)' && (tally.get(call)?.returned ?? 0) === 0,
-			),
-		).toStrictEqual([])
-		expect(CENSUS_REFUSALS.filter((call) => (tally.get(call)?.refused ?? 0) === 0)).toStrictEqual(
-			[],
-		)
-	})
+				.toStrictEqual([])
+			expect
+				.soft(
+					CENSUS_CALLS.filter(
+						(call) => call !== 'attachment(past)' && (tally.get(call)?.returned ?? 0) === 0,
+					),
+				)
+				.toStrictEqual([])
+			expect
+				.soft(CENSUS_REFUSALS.filter((call) => (tally.get(call)?.refused ?? 0) === 0))
+				.toStrictEqual([])
+		},
+	)
 })
 
 describe('crafted census file', () => {
