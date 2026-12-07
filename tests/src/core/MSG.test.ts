@@ -4,7 +4,7 @@ import {
 	MSG,
 	burnCFB,
 	isMSGError,
-	isMSGFile,
+	matchesMSG,
 	MSG_CATEGORY_DOCUMENT,
 	MSG_CATEGORY_ROOT,
 	MSG_END_OF_CHAIN,
@@ -207,11 +207,10 @@ describe('MSG — embedded messages', () => {
 		const index = (msg.fields?.attachments ?? []).findIndex((field) => field.embedded === true)
 		const burned = msg.attachment(index)
 		const kept = requireValue(msg.chain.messages[0]?.attachments[index])
-		const view = new DataView(kept.bytes.buffer, kept.bytes.byteOffset, kept.bytes.byteLength)
 
 		expect(kept.name).toBe(burned.name)
 		expect(kept.bytes).toStrictEqual(burned.bytes)
-		expect(isMSGFile(view)).toBe(true)
+		expect(matchesMSG(kept.bytes)).toBe(true)
 		expect(new MSG(kept.bytes).chain.messages[0]?.subject).toBe(msg.chain.messages[1]?.subject)
 	})
 
@@ -227,9 +226,7 @@ describe('MSG — embedded messages', () => {
 			})
 			const burned = new MSG(bytes).attachment(0).bytes
 
-			expect(isMSGFile(new DataView(burned.buffer, burned.byteOffset, burned.byteLength))).toBe(
-				true,
-			)
+			expect(matchesMSG(burned)).toBe(true)
 			expect(new MSG(burned).fields?.subject).toBe('Embedded')
 		},
 	)
@@ -443,11 +440,10 @@ describe('MSG — embedded messages', () => {
 		})
 		const { messages } = new MSG(bytes).chain
 		const kept = requireValue(messages[0]?.attachments[0])
-		const view = new DataView(kept.bytes.buffer, kept.bytes.byteOffset, kept.bytes.byteLength)
 
 		expect(messages).toHaveLength(1)
 		expect(kept.name).toBe('drawing.bin')
-		expect(isMSGFile(view)).toBe(true)
+		expect(matchesMSG(kept.bytes)).toBe(true)
 		expect(Buffer.from(kept.bytes).includes(Buffer.from(ole))).toBe(true)
 	})
 
@@ -1760,8 +1756,7 @@ describe('MSG — burn() round-trip', () => {
 			const original = new MSG(toArrayBuffer(readFixture(name)))
 			const burned = original.burn()
 
-			const view = new DataView(burned.buffer, burned.byteOffset, burned.byteLength)
-			expect(isMSGFile(view)).toBe(true)
+			expect(matchesMSG(burned)).toBe(true)
 
 			const reparsed = new MSG(toArrayBuffer(burned))
 
@@ -1904,6 +1899,32 @@ describe('MSG — non-CFB / malformed input throws typed MSGError', () => {
 
 		const thrown = captureError(() => new MSG(toArrayBuffer(bytes)))
 		expect(isMSGError(thrown)).toBe(true)
+	})
+
+	it('throws MSGError MALFORMED for a truncated CFB passed directly without hints', () => {
+		const truncated = readFixture('test.msg').slice(0, 200)
+		const thrown = captureError(() => new MSG(truncated))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('MALFORMED')
+	})
+
+	it('sniffs an unnamed EML byte payload without name or mime hints', () => {
+		const bytes = asciiBytes('From: alice@example.test\r\nSubject: Sniffed\r\n\r\nBody text')
+		const msg = new MSG({ bytes })
+
+		expect(msg.chain.format).toBe('eml')
+		expect(msg.chain.messages[0]?.subject).toBe('Sniffed')
+		expect(msg.chain.messages[0]?.text).toBe('Body text')
+	})
+
+	it('refuses a non-MAPI CFB payload via descriptor sniff with UNSUPPORTED', () => {
+		const docCfb = burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: 'WordDocument', category: MSG_CATEGORY_DOCUMENT, length: 0 },
+		])
+		const thrown = captureError(() => new MSG({ bytes: docCfb, name: 'unnamed.bin' }))
+
+		expect(isMSGError(thrown) && thrown.code).toBe('UNSUPPORTED')
 	})
 
 	// 0x0C1A001E and 0x0C1F001E hold PidTagSenderName and PidTagSenderEmailAddress as PT_STRING8

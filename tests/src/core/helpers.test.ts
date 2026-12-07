@@ -1,15 +1,26 @@
 import type { HTMLDocument } from '@orkestrel/html'
-import type { EmailMessage } from '@src/core'
+import type { EmailMessage, MIMEPart } from '@src/core'
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { decodeBase64, decodeUTF16LE, encodeUTF8 } from '@orkestrel/codec'
 import { parseDocument, renderHTML } from '@orkestrel/html'
 import {
+	burnCFB,
+	collectMessages,
+	extractMessage,
 	messageToHTML,
 	scanContentIds,
 	rewriteImageSources,
-	isMSGFile,
+	matchesEML,
+	matchesMSG,
 	MSG,
+	MSG_CATEGORY_DOCUMENT,
+	MSG_CATEGORY_ROOT,
 	MSG_CODEPAGES,
+	MSG_HEADER_PROPERTY_START_OFFSET,
+	MSG_HEADER_XBAT_COUNT_OFFSET,
+	MSG_HEADER_XBAT_START_OFFSET,
 	MIME_BASE64_VALUES,
 	RTF_COMPRESSED_MAGIC,
 	RTF_CRC_TABLE,
@@ -25,6 +36,7 @@ import {
 	truncateAtNull,
 	readUTF16String,
 	decodeText,
+	FALLBACK_ATTACHMENT_NAME,
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
 	MIME_MAX_HEADER_BYTES,
@@ -57,13 +69,24 @@ import {
 	extractAddresses,
 	inferExtension,
 	isMSGError,
+	parseEML,
+	parseMIMEPart,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { asciiBytes, DELIMITER_SCANS } from '../../setup.js'
+import {
+	asciiBytes,
+	buildEml,
+	CHILDLESS_CONTAINERS,
+	DELIMITER_SCANS,
+	NESTED_CONTAINERS,
+	patchBytes,
+} from '../../setup.js'
 import {
 	BOUND_BUDGET,
+	WORKSPACE_ROOT,
 	buildCompressedRTF,
 	frameCompressedRTF,
+	locateFATEntry,
 	readFixture,
 } from '../../setupServer.js'
 
@@ -720,35 +743,135 @@ describe('compareCFBName', () => {
 	})
 })
 
-describe('isMSGFile', () => {
-	it('returns true for a real CFB fixture', () => {
-		const bytes = readFixture('test.msg')
-		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(true)
+describe('matchesMSG', () => {
+	it.each(['test.msg', 'attachmentFiles.msg', 'msgInMsg.msg', 'unicode1.msg'])(
+		'returns true for the real MAPI fixture %s',
+		(name) => {
+			expect(matchesMSG(readFixture(name))).toBe(true)
+		},
+	)
+
+	it('returns true for burned .msg outputs and embedded .msg attachments', () => {
+		const original = new MSG(readFixture('msgInMsg.msg'))
+		const embeddedIndex = (original.fields?.attachments ?? []).findIndex(
+			(attachment) => attachment.embedded === true,
+		)
+		expect(matchesMSG(original.burn())).toBe(true)
+		expect(matchesMSG(original.attachment(embeddedIndex).bytes)).toBe(true)
 	})
 
-	it('returns true for the CFB magic header', () => {
-		const header = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
-		expect(isMSGFile(new DataView(header.buffer))).toBe(true)
+	it('returns false for synthetic non-MAPI OLE2/CFB files (.doc, .xls, .ppt, .msi) and root-only CFB', () => {
+		const rootOnly = burnCFB([{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0 }])
+		const wordDoc = burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: 'WordDocument', category: MSG_CATEGORY_DOCUMENT, length: 0 },
+		])
+		const excelXls = burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: 'Workbook', category: MSG_CATEGORY_DOCUMENT, length: 0 },
+		])
+		const ppt = burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: 'PowerPoint Document', category: MSG_CATEGORY_DOCUMENT, length: 0 },
+		])
+		const msi = burnCFB([
+			{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, children: [1], length: 0 },
+			{ name: '!_Tables', category: MSG_CATEGORY_DOCUMENT, length: 0 },
+		])
+
+		expect(matchesMSG(rootOnly)).toBe(false)
+		expect(matchesMSG(wordDoc)).toBe(false)
+		expect(matchesMSG(excelXls)).toBe(false)
+		expect(matchesMSG(ppt)).toBe(false)
+		expect(matchesMSG(msi)).toBe(false)
 	})
 
-	it('returns false for arbitrary ascii bytes', () => {
-		const bytes = asciiBytes('not a compound file at all')
-		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(false)
+	it('returns false for bare 8-byte CFB header, truncated CFB, invalid sector shift, and cyclic chains', () => {
+		const valid = readFixture('test.msg')
+		const bareHeader = Uint8Array.from(MSG_FILE_HEADER)
+		const truncated512 = valid.slice(0, 512)
+		const badShift = patchBytes(valid, [[30, 7]])
+		const propertyStart = new DataView(valid.buffer, valid.byteOffset, valid.byteLength).getInt32(
+			MSG_HEADER_PROPERTY_START_OFFSET,
+			true,
+		)
+		const fatOffset = locateFATEntry(valid, propertyStart)
+		const cyclicDir = patchBytes(valid, [
+			[fatOffset, propertyStart & 0xff],
+			[fatOffset + 1, (propertyStart >>> 8) & 0xff],
+			[fatOffset + 2, (propertyStart >>> 16) & 0xff],
+			[fatOffset + 3, (propertyStart >>> 24) & 0xff],
+		])
+		const badXbat = patchBytes(valid, [
+			[MSG_HEADER_XBAT_COUNT_OFFSET, 1],
+			[MSG_HEADER_XBAT_START_OFFSET, propertyStart],
+		])
+
+		expect(matchesMSG(bareHeader)).toBe(false)
+		expect(matchesMSG(truncated512)).toBe(false)
+		expect(matchesMSG(badShift)).toBe(false)
+		expect(matchesMSG(cyclicDir)).toBe(false)
+		expect(matchesMSG(badXbat)).toBe(false)
 	})
 
-	it('returns false for an empty buffer', () => {
-		const bytes = new Uint8Array(0)
-		expect(isMSGFile(new DataView(bytes.buffer))).toBe(false)
+	it('returns false for empty, ASCII, detached, and resized out-of-bounds buffers without throwing', () => {
+		const detached = readFixture('test.msg')
+		structuredClone(detached.buffer, { transfer: [detached.buffer] })
+
+		const resizable = new ArrayBuffer(1024, { maxByteLength: 1024 })
+		const resizedView = new Uint8Array(resizable, 512, 512)
+		resizable.resize(256)
+
+		expect(matchesMSG(new Uint8Array(0))).toBe(false)
+		expect(matchesMSG(asciiBytes('not a compound file at all'))).toBe(false)
+		expect(matchesMSG(detached)).toBe(false)
+		expect(matchesMSG(resizedView)).toBe(false)
 	})
 
 	it('keeps answering after a consumer tries to write the published signature', () => {
-		// MSG_FILE_HEADER reaches consumers through the barrel and isMSGFile reads it on
-		// every call, so an accepted write would break the check for the rest of the process.
 		expect(Reflect.set(MSG_FILE_HEADER, 0, 0x00)).toBe(false)
 		expect(MSG_FILE_HEADER[0]).toBe(0xd0)
 
-		const bytes = readFixture('test.msg')
-		expect(isMSGFile(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(true)
+		expect(matchesMSG(readFixture('test.msg'))).toBe(true)
+	})
+})
+
+describe('matchesEML', () => {
+	const related = new Uint8Array(
+		readFileSync(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'related.eml')),
+	)
+
+	it('returns true for real EML fixtures and matches parseEML agreement across inputs', () => {
+		const candidates: ReadonlyArray<string | Uint8Array> = [
+			related,
+			'From: alice@example.test\r\nSubject: Hi\r\n\r\nBody',
+			'MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nBody',
+			'From: Alice\nSubject: Hi\n\nBody',
+			'GET / HTTP/1.1\r\nHost: example.test\r\nFrom: alice@example.test\r\n\r\n',
+			'Content-Type: application/json\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\n{}',
+			'event: message\ndata: {"a":1}\n\n',
+			'from: alice@example.test\nto:\n  - bob@example.test',
+			'{"from":"alice@example.test","subject":"Hi"}',
+			readFixture('test.msg'),
+			new Uint8Array(0),
+		]
+
+		expect(matchesEML(related)).toBe(true)
+		for (const candidate of candidates) {
+			expect(matchesEML(candidate)).toBe(parseEML(candidate) !== undefined)
+		}
+	})
+
+	it('returns false for detached and resized out-of-bounds buffers without throwing', () => {
+		const detached = asciiBytes('From: a@example.test\r\nSubject: Hi\r\n\r\nBody')
+		structuredClone(detached.buffer, { transfer: [detached.buffer] })
+
+		const resizable = new ArrayBuffer(64, { maxByteLength: 64 })
+		const resizedView = new Uint8Array(resizable, 32, 32)
+		resizable.resize(8)
+
+		expect(matchesEML(detached)).toBe(false)
+		expect(matchesEML(resizedView)).toBe(false)
 	})
 })
 
@@ -1972,5 +2095,586 @@ describe('rewriteImageSources', () => {
 		rewriteImageSources(document, sources)
 
 		expect(renderHTML(document)).toBe(html)
+	})
+})
+
+const ENCLOSED_MESSAGE =
+	'From: Inner Sender <inner@example.test>\r\nSubject: =?UTF-8?Q?Caf=C3=A9_notes?=\r\n' +
+	'Content-Type: multipart/mixed; boundary="IN"\r\n\r\n' +
+	'--IN\r\nContent-Type: text/plain\r\n\r\ninner text\r\n' +
+	'--IN\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="inner.pdf"\r\n\r\n' +
+	'PDF\r\n--IN--'
+const FORWARD_HEADERS: ReadonlyArray<readonly [string, string]> = [
+	['From', 'outer@example.test'],
+	['Subject', 'Outer'],
+	['Content-Type', 'multipart/mixed; boundary="OUT"'],
+]
+const FORWARD_BODY =
+	'--OUT\r\nContent-Type: text/plain\r\n\r\nouter text\r\n' +
+	`--OUT\r\nContent-Type: message/rfc822\r\n\r\n${ENCLOSED_MESSAGE}\r\n--OUT--`
+const TWO_LEVELS =
+	'Subject: Root\r\nContent-Type: multipart/mixed; boundary="R"\r\n\r\n' +
+	'--R\r\nContent-Type: text/plain\r\n\r\nroot text\r\n' +
+	'--R\r\nContent-Type: message/rfc822\r\n\r\n' +
+	'Subject: First\r\nContent-Type: multipart/mixed; boundary="F"\r\n\r\n' +
+	'--F\r\nContent-Type: text/plain\r\n\r\nfirst text\r\n' +
+	'--F\r\nContent-Type: message/rfc822\r\n\r\nSubject: Deep\r\n\r\ndeep text\r\n--F--\r\n' +
+	'--R\r\nContent-Type: message/rfc822\r\n\r\nSubject: Second\r\n\r\nsecond text\r\n--R--'
+const RELATED_HEADERS: ReadonlyArray<readonly [string, string]> = [
+	['Subject', 'Related'],
+	['Content-Type', 'multipart/related; boundary="REL"'],
+]
+const RELATED_BODY =
+	'--REL\r\nContent-Type: text/html\r\n\r\n<img src="cid:x">\r\n' +
+	'--REL\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <x>\r\n\r\n' +
+	'iVBORw==\r\n--REL--'
+const ATTACHMENT_NAMES: ReadonlyArray<readonly [string, string, string, string]> = [
+	[
+		'the filename parameter before the name parameter and the subject',
+		'Content-Type: message/rfc822; name="n.eml"\r\nContent-Disposition: attachment; filename="f.eml"',
+		'Subject: S\r\n\r\nx',
+		'f.eml',
+	],
+	[
+		'the name parameter before the subject',
+		'Content-Type: message/rfc822; name="n.eml"',
+		'Subject: S\r\n\r\nx',
+		'n.eml',
+	],
+	[
+		'the decoded subject of an enclosed message',
+		'Content-Type: message/rfc822',
+		'Subject: =?UTF-8?B?Q2Fmw6k=?=\r\n\r\nx',
+		'Café.eml',
+	],
+	[
+		'the fallback for an enclosed message with no subject',
+		'Content-Type: message/rfc822',
+		'From: a@x.test\r\n\r\nx',
+		FALLBACK_ATTACHMENT_NAME,
+	],
+	[
+		'the fallback for an empty enclosure',
+		'Content-Type: message/rfc822',
+		'',
+		FALLBACK_ATTACHMENT_NAME,
+	],
+	[
+		'the name parameter of an inline leaf',
+		'Content-Type: application/pdf; name="inline.pdf"\r\nContent-Disposition: inline',
+		'PDF',
+		'inline.pdf',
+	],
+	[
+		'the filename parameter of an inline leaf before its name parameter',
+		'Content-Type: application/pdf; name="n.pdf"\r\nContent-Disposition: inline; filename="f.pdf"',
+		'PDF',
+		'f.pdf',
+	],
+	[
+		'the fallback for a leaf with a subject header of its own',
+		'Content-Type: application/pdf\r\nSubject: Not a message',
+		'PDF',
+		FALLBACK_ATTACHMENT_NAME,
+	],
+]
+const HELPER_CONTENT_IDS: ReadonlyArray<readonly [string, string | undefined]> = [
+	['<x>', 'x'],
+	['<part1.abc@example.test>', 'part1.abc@example.test'],
+	['bare@example.test', 'bare@example.test'],
+	['< spaced@example.test >', 'spaced@example.test'],
+	[' <outer@example.test> ', 'outer@example.test'],
+	['<>', undefined],
+]
+const UNNAMED_LEAVES: readonly string[] = [
+	'text/calendar',
+	'application/octet-stream',
+	'message/partial; id="a"; number=1',
+	'message/external-body; access-type=URL',
+	'text/rfc822-headers',
+]
+const LITERAL_WORD_NAMES: ReadonlyArray<readonly [string, string]> = [
+	['filename', "Content-Disposition: attachment; filename*=UTF-8''%3D%3Futf-8%3FQ%3Fx%3F%3D.txt"],
+	['name', "Content-Type: application/pdf; name*=UTF-8''%3D%3Futf-8%3FQ%3Fx%3F%3D.txt"],
+]
+const PAST_BOUND_TEXT = 'a'.repeat(MIME_MAX_HEADER_BYTES + 1)
+const PAST_BOUND: ReadonlyArray<readonly [string, MIMEPart]> = [
+	[
+		'from on the root',
+		{
+			headers: new Map([['from', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'to on the root',
+		{
+			headers: new Map([['to', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'cc on the root',
+		{
+			headers: new Map([['cc', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'subject on the root',
+		{
+			headers: new Map([['subject', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'content-id on an attachment root',
+		{
+			headers: new Map([
+				['content-type', { value: 'application/pdf', params: new Map() }],
+				['content-id', { value: PAST_BOUND_TEXT, params: new Map() }],
+			]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+	[
+		'subject on an enclosed message',
+		{
+			headers: new Map([['content-type', { value: 'message/rfc822', params: new Map() }]]),
+			body: new Uint8Array(),
+			parts: [
+				{
+					headers: new Map([['subject', { value: PAST_BOUND_TEXT, params: new Map() }]]),
+					body: new Uint8Array(),
+					parts: [],
+				},
+			],
+		},
+	],
+	[
+		'boundary on a multipart root with no part',
+		{
+			headers: new Map([
+				[
+					'content-type',
+					{ value: 'multipart/mixed', params: new Map([['boundary', PAST_BOUND_TEXT]]) },
+				],
+			]),
+			body: new Uint8Array(),
+			parts: [],
+		},
+	],
+]
+
+describe('extractMessage', () => {
+	it.for(PAST_BOUND)(
+		'throws MSGError RANGE for %s one code unit past MIME_MAX_HEADER_BYTES',
+		([, part]) => {
+			const thrown = captureError(() => extractMessage(part))
+
+			expect(isMSGError(thrown) && thrown.code).toBe('RANGE')
+			expect(isMSGError(thrown) && thrown.context).toEqual({
+				length: MIME_MAX_HEADER_BYTES + 1,
+				max: MIME_MAX_HEADER_BYTES,
+			})
+		},
+	)
+
+	it('extracts from/to/cc/subject/date/text and a disposition attachment', () => {
+		const raw = buildEml(
+			[
+				['From', 'Alice <alice@example.com>'],
+				['To', 'bob@example.com, carol@example.com'],
+				['Cc', 'dave@example.com'],
+				['Subject', 'Hello'],
+				['Date', 'Fri, 15 Mar 2024 12:34:56 GMT'],
+				['Content-Type', 'multipart/mixed; boundary="AAA"'],
+			],
+			'--AAA\r\n' +
+				'Content-Type: text/plain\r\n\r\n' +
+				'Body text\r\n' +
+				'--AAA\r\n' +
+				'Content-Type: text/plain\r\n' +
+				'Content-Disposition: attachment; filename="file.txt"\r\n\r\n' +
+				'attachment content\r\n' +
+				'--AAA--',
+		)
+
+		const part = parseMIMEPart(raw)
+		const message = extractMessage(part)
+
+		expect(message.from).toBe('Alice <alice@example.com>')
+		expect(message.to).toEqual(['bob@example.com', 'carol@example.com'])
+		expect(message.cc).toEqual(['dave@example.com'])
+		expect(message.subject).toBe('Hello')
+		expect(message.date?.toUTCString()).toBe('Fri, 15 Mar 2024 12:34:56 GMT')
+		expect(message.text).toBe('Body text')
+		expect(message.html).toBe('')
+		expect(message.attachments).toHaveLength(1)
+		const [attachment] = message.attachments
+		expect(attachment?.name).toBe('file.txt')
+		expect(attachment?.mimeType).toBe('text/plain')
+		expect(new TextDecoder().decode(requireValue(attachment).bytes)).toBe('attachment content')
+	})
+
+	it('extracts from/to/cc/subject/text from a MIME tree', () => {
+		const raw = buildEml(
+			[
+				['From', 'Alice <alice@example.com>'],
+				['To', 'bob@example.com'],
+				['Subject', 'Hello'],
+			],
+			'Body text',
+		)
+		const part = parseMIMEPart(raw)
+		const message = extractMessage(part)
+
+		expect(message.from).toBe('Alice <alice@example.com>')
+		expect(message.to).toEqual(['bob@example.com'])
+		expect(message.subject).toBe('Hello')
+		expect(message.text).toBe('Body text')
+	})
+
+	it('joins several From mailboxes with a comma and a space', () => {
+		const raw = buildEml([['From', '"Roe, Rick" <rick@x.test>, jane@x.test (Jane)']], 'Body')
+		expect(extractMessage(parseMIMEPart(raw)).from).toBe('Roe, Rick <rick@x.test>, jane@x.test')
+	})
+
+	it('reads one recipient per mailbox from To and Cc lists with groups and comments', () => {
+		const raw = buildEml(
+			[
+				['To', 'Team: a@x.test, "B, Bee" <b@x.test>;, c@x.test (C, Cee)'],
+				['Cc', 'undisclosed-recipients:;'],
+				['Subject', '=?UTF-8?B?ww==?= =?UTF-8?B?qQ==?=; draft'],
+			],
+			'Body',
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.to).toEqual(['a@x.test', 'B, Bee <b@x.test>', 'c@x.test'])
+		expect(message.cc).toEqual([])
+		expect(message.subject).toBe('é; draft')
+	})
+
+	it('leaves date undefined when the Date header is absent', () => {
+		const raw = buildEml([['Content-Type', 'text/plain']], 'no date here')
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.date).toBeUndefined()
+	})
+
+	it('leaves date undefined when the Date header is malformed', () => {
+		const raw = buildEml(
+			[
+				['Date', 'not a real date'],
+				['Content-Type', 'text/plain'],
+			],
+			'body',
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.date).toBeUndefined()
+	})
+
+	it('collects an html part separately from a text part', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="BBB"']],
+			'--BBB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n' +
+				'--BBB\r\nContent-Type: text/html\r\n\r\n<p>html body</p>\r\n--BBB--',
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.text).toBe('plain body')
+		expect(message.html).toBe('<p>html body</p>')
+	})
+
+	it('decodes a text body in its declared charset', () => {
+		const raw = buildEml(
+			[['Content-Type', 'text/plain; charset=koi8-r']],
+			'\xf0\xd2\xc9\xd7\xc5\xd4',
+		)
+		expect(extractMessage(parseMIMEPart(raw)).text).toBe('Привет')
+	})
+
+	it('decodes a text body with no charset parameter in the inferred charset', () => {
+		const raw = buildEml([['Content-Type', 'text/plain']], 'Caf\xe9 \x80')
+		expect(extractMessage(parseMIMEPart(raw)).text).toBe('Café €')
+	})
+
+	it('keeps an enclosed part as one attachment named for its subject and reads none of its parts', () => {
+		const message = extractMessage(parseMIMEPart(buildEml(FORWARD_HEADERS, FORWARD_BODY)))
+
+		expect(message.text).toBe('outer text')
+		expect(message.html).toBe('')
+		expect(message.attachments).toStrictEqual([
+			{ name: 'Café notes.eml', mimeType: 'message/rfc822', bytes: asciiBytes(ENCLOSED_MESSAGE) },
+		])
+	})
+
+	it('copies the transfer-decoded bytes of a base64 enclosed part', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="B"']],
+			'--B\r\nContent-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\n' +
+				`${btoa(ENCLOSED_MESSAGE)}\r\n--B--`,
+		)
+		const [attachment] = extractMessage(parseMIMEPart(raw)).attachments
+		expect(attachment?.mimeType).toBe('message/global')
+		expect(attachment?.bytes).toStrictEqual(asciiBytes(ENCLOSED_MESSAGE))
+	})
+
+	it.each(ATTACHMENT_NAMES)('names an attachment from %s', (_title, headers, body, expected) => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="N"']],
+			`--N\r\n${headers}\r\n\r\n${body}\r\n--N--`,
+		)
+		expect(extractMessage(parseMIMEPart(raw)).attachments.map((entry) => entry.name)).toEqual([
+			expected,
+		])
+	})
+
+	it.each(HELPER_CONTENT_IDS)('reads the Content-ID %j as the id %j', (contentId, expected) => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="I"']],
+			`--I\r\nContent-Type: application/pdf\r\nContent-ID: ${contentId}\r\n` +
+				'Content-Disposition: attachment; filename="named.pdf"\r\n\r\nPDF\r\n--I--',
+		)
+		const [attachment] = extractMessage(parseMIMEPart(raw)).attachments
+		expect(attachment?.id).toBe(expected)
+		expect(attachment !== undefined && 'id' in attachment).toBe(expected !== undefined)
+	})
+
+	it.each([
+		['<logo@example.test> (company logo)', 'logo@example.test'],
+		['(company logo) <logo@example.test>', 'logo@example.test'],
+	])('reads the Content-ID %j without its comment as the id %j', (contentId, expected) => {
+		const raw = buildEml(
+			[
+				['Content-Type', 'image/png'],
+				['Content-ID', contentId],
+			],
+			'PNG',
+		)
+		expect(extractMessage(parseMIMEPart(raw)).attachments[0]?.id).toBe(expected)
+	})
+
+	it('omits the id of an attachment with no Content-ID', () => {
+		const [attachment] = extractMessage(
+			parseMIMEPart(buildEml([['Content-Type', 'application/pdf']], 'PDF')),
+		).attachments
+		expect(attachment).toStrictEqual({
+			name: FALLBACK_ATTACHMENT_NAME,
+			mimeType: 'application/pdf',
+			bytes: asciiBytes('PDF'),
+		})
+	})
+
+	it('reaches an unnamed inline image of a multipart/related message with its id and decoded bytes', () => {
+		const message = extractMessage(parseMIMEPart(buildEml(RELATED_HEADERS, RELATED_BODY)))
+		expect(message.html).toBe('<img src="cid:x">')
+		expect(message.attachments).toStrictEqual([
+			{
+				name: FALLBACK_ATTACHMENT_NAME,
+				mimeType: 'image/png',
+				bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+				id: 'x',
+			},
+		])
+	})
+
+	it.each(UNNAMED_LEAVES)('keeps an unnamed %s leaf as an attachment', (contentType) => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="U"']],
+			`--U\r\nContent-Type: text/plain\r\n\r\nbody\r\n--U\r\nContent-Type: ${contentType}\r\n\r\nDATA\r\n--U--`,
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.text).toBe('body')
+		expect(message.attachments).toStrictEqual([
+			{
+				name: FALLBACK_ATTACHMENT_NAME,
+				mimeType: contentType.split(';')[0],
+				bytes: asciiBytes('DATA'),
+			},
+		])
+	})
+
+	it.each(CHILDLESS_CONTAINERS)(
+		'reads a childless multipart container with %s',
+		(_title, headers, body, text, attachments) => {
+			const message = extractMessage(parseMIMEPart(buildEml(headers, body)))
+			expect(message.text).toBe(text)
+			expect(message.html).toBe('')
+			expect(message.attachments.map((entry) => entry.bytes)).toStrictEqual(
+				attachments.map(asciiBytes),
+			)
+			expect(message.attachments.map((entry) => entry.mimeType)).toStrictEqual(
+				attachments.map(() => 'multipart/mixed'),
+			)
+		},
+	)
+
+	it.each(NESTED_CONTAINERS)('reads %s', (_title, headers, body, text) => {
+		const message = extractMessage(parseMIMEPart(buildEml(headers, body)))
+		expect(message.text).toBe(text)
+		expect(message.attachments).toEqual([])
+	})
+
+	it('reads an inline text part with a Content-ID as body text', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/related; boundary="R"']],
+			'--R\r\nContent-Type: text/plain\r\nContent-Disposition: inline\r\nContent-ID: <t>\r\n\r\nbody\r\n--R--',
+		)
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.text).toBe('body')
+		expect(message.attachments).toEqual([])
+	})
+
+	it('reads a part whose type value is empty as text/plain in its charset', () => {
+		const raw = buildEml([['Content-Type', '; charset=koi8-r']], '\xf0\xd2\xc9\xd7\xc5\xd4')
+		const message = extractMessage(parseMIMEPart(raw))
+		expect(message.text).toBe('Привет')
+		expect(message.attachments).toEqual([])
+	})
+
+	it.each(LITERAL_WORD_NAMES)(
+		'reads a literal encoded word in the %s parameter once',
+		(_title, header) => {
+			const raw = buildEml(
+				[['Content-Type', 'multipart/mixed; boundary="W"']],
+				`--W\r\n${header}\r\n\r\nx\r\n--W--`,
+			)
+			expect(extractMessage(parseMIMEPart(raw)).attachments.map((entry) => entry.name)).toEqual([
+				'=?utf-8?Q?x?=.txt',
+			])
+		},
+	)
+
+	it('keeps a root part of a non-text type as the one attachment', () => {
+		const message = extractMessage(
+			parseMIMEPart(buildEml([['Content-Type', 'application/pdf; name="whole.pdf"']], 'PDF')),
+		)
+		expect(message.text).toBe('')
+		expect(message.attachments.map((entry) => [entry.name, entry.mimeType])).toEqual([
+			['whole.pdf', 'application/pdf'],
+		])
+	})
+
+	it('keeps every byte of an 8bit attachment', () => {
+		const every = String.fromCharCode(...Array.from({ length: 256 }, (_, index) => index))
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="CCC"']],
+			'--CCC\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: 8bit\r\n' +
+				`Content-Disposition: attachment; filename="all.bin"\r\n\r\n${every}\r\n--CCC--`,
+		)
+		const [attachment] = extractMessage(parseMIMEPart(raw)).attachments
+		expect(Array.from(requireValue(attachment).bytes)).toEqual(
+			Array.from({ length: 256 }, (_, index) => index),
+		)
+	})
+})
+
+describe('collectMessages', () => {
+	it('returns the root message alone when no part encloses a message', () => {
+		const root = parseMIMEPart(buildEml([['Subject', 'Only']], 'Body'))
+		expect(collectMessages(root)).toStrictEqual([extractMessage(root)])
+	})
+
+	it('yields an enclosed message after the root with its own fields and attachments', () => {
+		const messages = collectMessages(parseMIMEPart(buildEml(FORWARD_HEADERS, FORWARD_BODY)))
+
+		expect(messages).toHaveLength(2)
+		const [outer, inner] = messages
+		expect(outer?.subject).toBe('Outer')
+		expect(outer?.text).toBe('outer text')
+		expect(outer?.attachments.map((entry) => entry.bytes)).toStrictEqual([
+			asciiBytes(ENCLOSED_MESSAGE),
+		])
+		expect(inner?.from).toBe('Inner Sender <inner@example.test>')
+		expect(inner?.subject).toBe('Café notes')
+		expect(inner?.text).toBe('inner text')
+		expect(inner?.attachments).toStrictEqual([
+			{ name: 'inner.pdf', mimeType: 'application/pdf', bytes: asciiBytes('PDF') },
+		])
+	})
+
+	it('orders two levels of enclosure and two siblings depth-first in document order', () => {
+		const messages = collectMessages(parseMIMEPart(asciiBytes(TWO_LEVELS)))
+		expect(messages.map((message) => [message.subject, message.text])).toEqual([
+			['Root', 'root text'],
+			['First', 'first text'],
+			['Deep', 'deep text'],
+			['Second', 'second text'],
+		])
+		expect(messages.map((message) => message.attachments.length)).toEqual([2, 1, 0, 0])
+	})
+
+	it('finds an enclosed message inside a nested multipart before a later sibling', () => {
+		const raw = asciiBytes(
+			'Subject: Root\r\nContent-Type: multipart/mixed; boundary="M"\r\n\r\n' +
+				'--M\r\nContent-Type: multipart/alternative; boundary="A"\r\n\r\n' +
+				'--A\r\nContent-Type: text/plain\r\n\r\nroot text\r\n' +
+				'--A\r\nContent-Type: message/rfc822\r\n\r\nSubject: Inside\r\n\r\ninside\r\n--A--\r\n' +
+				'--M\r\nContent-Type: message/rfc822\r\n\r\nSubject: After\r\n\r\nafter\r\n--M--',
+		)
+		expect(collectMessages(parseMIMEPart(raw)).map((message) => message.subject)).toEqual([
+			'Root',
+			'Inside',
+			'After',
+		])
+	})
+
+	it('reads a base64 message/global enclosure as a message', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="G"']],
+			'--G\r\nContent-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\n' +
+				`${btoa('Subject: Caf\xc3\xa9\r\n\r\nglobal text')}\r\n--G--`,
+		)
+		const [, inner] = collectMessages(parseMIMEPart(raw))
+		expect(inner?.subject).toBe('Café')
+		expect(inner?.text).toBe('global text')
+	})
+
+	it('keeps an empty enclosure as an attachment and yields no message for it', () => {
+		const raw = buildEml(
+			[['Content-Type', 'multipart/mixed; boundary="E"']],
+			'--E\r\nContent-Type: message/rfc822\r\n\r\n\r\n--E--',
+		)
+		const messages = collectMessages(parseMIMEPart(raw))
+		expect(messages).toHaveLength(1)
+		expect(messages[0]?.attachments).toStrictEqual([
+			{ name: FALLBACK_ATTACHMENT_NAME, mimeType: 'message/rfc822', bytes: new Uint8Array(0) },
+		])
+	})
+
+	it('yields a truncated enclosed message without throwing', () => {
+		const raw = buildEml(
+			[
+				['Subject', 'Outer'],
+				['Content-Type', 'multipart/mixed; boundary="T"'],
+			],
+			'--T\r\nContent-Type: message/rfc822\r\n\r\nSubject: Cut\r\nFrom: cut@exa',
+		)
+		expect(collectMessages(parseMIMEPart(raw)).map((message) => message.subject)).toEqual([
+			'Outer',
+			'Cut',
+		])
+	})
+
+	it('chains a message whose root part is itself an enclosure', () => {
+		const raw = asciiBytes(
+			'Subject: Wrapper\r\nContent-Type: message/rfc822\r\n\r\n' +
+				'Subject: Middle\r\nContent-Type: message/rfc822\r\n\r\nSubject: Core\r\n\r\ncore text',
+		)
+		const messages = collectMessages(parseMIMEPart(raw))
+		expect(messages.map((message) => [message.subject, message.text])).toEqual([
+			['Wrapper', ''],
+			['Middle', ''],
+			['Core', 'core text'],
+		])
+		expect(messages.map((message) => message.attachments.map((entry) => entry.name))).toEqual([
+			['Middle.eml'],
+			['Core.eml'],
+			[],
+		])
 	})
 })

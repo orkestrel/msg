@@ -35,6 +35,7 @@ import {
 import { MSGError } from './errors.js'
 import {
 	MSG_END_OF_CHAIN,
+	MSG_FILE_HEADER,
 	MSG_UNUSED_BLOCK,
 	MSG_SECTOR_SIZE,
 	MSG_L_BIG_BLOCK_SIZE,
@@ -83,8 +84,10 @@ import {
 	HOST_MAX_STRING_LENGTH,
 } from './constants.js'
 import {
+	collectMessages,
 	detectFormat,
-	isMSGFile,
+	matchesEML,
+	matchesMSG,
 	truncateAtNull,
 	readUTF16String,
 	decodeText,
@@ -97,7 +100,7 @@ import {
 	computePaddedLength,
 } from './helpers.js'
 import { parseMIMEPart } from './parsers.js'
-import { burnCFB, collectMessages, extractMessageFromMSG } from './shapers.js'
+import { burnCFB, extractMessageFromMSG } from './shapers.js'
 
 // === MSG
 
@@ -203,7 +206,8 @@ export class MSG implements MSGInterface {
 		this.#totalSectors = Math.ceil(this.#byteLength / MSG_SECTOR_SIZE)
 
 		const format = sniffFormat
-			? (detectFormat(name, mime) ?? (isMSGFile(this.#view) ? 'msg' : undefined))
+			? (detectFormat(name, mime) ??
+				(matchesMSG(bytes) ? 'msg' : matchesEML(bytes) ? 'eml' : undefined))
 			: 'msg'
 
 		if (format === undefined) {
@@ -476,7 +480,10 @@ export class MSG implements MSGInterface {
 	// === Header Parsing
 
 	#parseHeader(): void {
-		if (!isMSGFile(this.#view)) {
+		if (
+			this.#byteLength < MSG_FILE_HEADER.length ||
+			!MSG_FILE_HEADER.every((byte, index) => this.#view.getUint8(index) === byte)
+		) {
 			throw new MSGError('UNSUPPORTED', 'Input is not a recognized CFB/MSG file')
 		}
 		if (this.#byteLength < MSG_SECTOR_SIZE) {

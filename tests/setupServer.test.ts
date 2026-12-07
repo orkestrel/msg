@@ -8,6 +8,7 @@ import {
 	MSG_CATEGORY_DIRECTORY,
 	MSG_CATEGORY_DOCUMENT,
 	MSG_FIELD_TYPES,
+	MSG_FILE_HEADER,
 	MSG_PIDLIDS,
 	RTF_COMPRESSED_MAGIC,
 	RTF_MAX_DEPTH,
@@ -16,7 +17,7 @@ import {
 	extractRTFHTML,
 	fileTimeToUTCString,
 	isMSGError,
-	isMSGFile,
+	matchesMSG,
 	parseMIMEPart,
 	readMicrosoftUUID,
 } from '@src/core'
@@ -475,7 +476,7 @@ describe('buildCompoundFile', () => {
 			{ name: '__substg1.0_0037001F', bytes: encodeUnicodeValue('Built') },
 		])
 
-		expect(isMSGFile(new DataView(bytes.buffer))).toBe(true)
+		expect(matchesMSG(bytes)).toBe(true)
 		expect(new MSG(bytes).fields?.subject).toBe('Built')
 	})
 })
@@ -583,7 +584,8 @@ describe('buildChainFile', () => {
 		const view = new DataView(bytes.buffer)
 
 		expect(bytes.length).toBe(1024)
-		expect(isMSGFile(view)).toBe(true)
+		expect(Array.from(bytes.subarray(0, MSG_FILE_HEADER.length))).toEqual(MSG_FILE_HEADER)
+		expect(matchesMSG(bytes)).toBe(false)
 		expect([0x2c, 0x30, 0x4c].map((offset) => view.getInt32(offset, true))).toEqual([1, 0, 0])
 		expect([0, 1, 2, 127].map((sector) => view.getInt32(512 + 4 * sector, true))).toEqual([
 			1, 2, -1, -1,

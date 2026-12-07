@@ -71,12 +71,15 @@ await new GuideCommand({
 		isEmailFormat,
 		isEmailMessage,
 		isMSGError,
-		isMSGFile,
+		matchesEML,
+		matchesMSG,
 		messageToHTML,
 		MSG,
 		MSG_CATEGORY_ROOT,
+		MSG_FILE_HEADER,
 		MSGError,
 		parseContentId,
+		parseEML,
 		parseMIMEPart,
 		readMicrosoftUUID,
 		readUTF16String,
@@ -241,7 +244,8 @@ await new GuideCommand({
 			expect(roundUpToMultiple(10, 8)).toBe(16)
 			expect(computeSectors(100, 64)).toBe(2)
 			expect(compareCFBName('a', 'b')).toBeLessThan(0)
-			expect(isMSGFile(new DataView(new Uint8Array(8).buffer))).toBe(false)
+			expect(matchesMSG(new Uint8Array(8))).toBe(false)
+			expect(matchesEML('From: alice@example.test\r\nSubject: Hi\r\n\r\nBody')).toBe(true)
 			expect(resolveCodepage(1251)).toBe('windows-1251')
 			expect(resolveCodepage(undefined)).toBe('windows-1252')
 			expect(resolveCharset(204, 1252)).toBe(1251)
@@ -296,7 +300,7 @@ await new GuideCommand({
 			).toStrictEqual(['Team <team@example.test>', 'Roe, Rick <rick@example.test>'])
 		})
 
-		it('burns the Shapers fence entry list into bytes the magic check accepts', () => {
+		it('burns the Shapers fence entry list into bytes with the CFB header signature', () => {
 			// The fence writes the exported category rather than a bare 5, so this pins the two
 			// together: a change to the constant reddens here instead of leaving the fence stale.
 			expect(MSG_CATEGORY_ROOT).toBe(5)
@@ -307,12 +311,11 @@ await new GuideCommand({
 			const burned = burnCFB(entries)
 
 			expect(burned).toBeInstanceOf(Uint8Array)
-			expect(isMSGFile(new DataView(burned.buffer, burned.byteOffset, burned.byteLength))).toBe(
-				true,
-			)
+			expect(Array.from(burned.subarray(0, MSG_FILE_HEADER.length))).toEqual(MSG_FILE_HEADER)
+			expect(matchesMSG(burned)).toBe(false)
 		})
 
-		it('projects the Shapers fence MIME tree and MSG field tree into the documented messages', () => {
+		it('projects the Helpers fence MIME tree and MSG field tree into the documented messages', () => {
 			const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 
 			expect(extractMessage(part)).toStrictEqual({
@@ -452,12 +455,13 @@ await new GuideCommand({
 			)
 		})
 
-		it('parses the Parsers fence text into the documented tree', () => {
+		it('parses the Parsers fence text into the documented tree and EML chain', () => {
 			const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 
 			expect(part.body).toStrictEqual(new TextEncoder().encode('Body text'))
 			expect(part.parts).toStrictEqual([])
 			expect(part.headers.get('subject')?.value).toBe('Hi')
+			expect(parseEML('From: alice@example.test\r\nSubject: Hi\r\n\r\nBody')?.format).toBe('eml')
 		})
 
 		it('answers true for every Validators fence value', () => {
@@ -505,9 +509,7 @@ await new GuideCommand({
 
 			const rebuilt = msg.burn()
 			expect(rebuilt).toBeInstanceOf(Uint8Array)
-			expect(isMSGFile(new DataView(rebuilt.buffer, rebuilt.byteOffset, rebuilt.byteLength))).toBe(
-				true,
-			)
+			expect(matchesMSG(rebuilt)).toBe(true)
 		})
 	})
 })

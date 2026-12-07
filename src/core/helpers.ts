@@ -1,5 +1,13 @@
 import type { HTMLDocument } from '@orkestrel/html'
-import type { EmailFormat, EmailMessage, MIMEDelimiter, MIMEHeader, RTFFrame } from './types.js'
+import type {
+	EmailAttachment,
+	EmailFormat,
+	EmailMessage,
+	MIMEDelimiter,
+	MIMEHeader,
+	MIMEPart,
+	RTFFrame,
+} from './types.js'
 import { isUTF8 } from '@orkestrel/codec'
 import { attempt, isSafeInteger } from '@orkestrel/contract'
 import {
@@ -10,24 +18,45 @@ import {
 	walkNodes,
 } from '@orkestrel/html'
 import { MSGError } from './errors.js'
-import { parseContentId } from './parsers.js'
+import { parseContentId, parseEML } from './parsers.js'
 import {
 	EML_EXTENSIONS,
 	EML_MIME_TYPES,
+	FALLBACK_ATTACHMENT_NAME,
 	FALLBACK_CHARSET,
 	HOST_MAX_STRING_LENGTH,
 	HOST_MAX_UTF16_BYTES,
 	HTML_MAX_LENGTH,
 	HTML_MAX_OPENERS,
 	MIME_BASE64_VALUES,
+	MIME_ENCLOSED_TYPES,
 	MIME_EXTENSIONS,
 	MIME_MAX_HEADER_BYTES,
 	MIME_PARAMETER_HEADERS,
 	MIME_WORD_PARAMETERS,
-	MSG_EXTENSIONS,
+	MSG_BURNER_NAME_MAX,
+	MSG_CATEGORY_DIRECTORY,
+	MSG_CATEGORY_DOCUMENT,
+	MSG_CATEGORY_ROOT,
 	MSG_CODEPAGES,
+	MSG_DIRECTORY_ENTRY_SIZE,
+	MSG_END_OF_CHAIN,
+	MSG_EXTENSIONS,
 	MSG_FILE_HEADER,
+	MSG_HEADER_BAT_COUNT_OFFSET,
+	MSG_HEADER_BAT_START_OFFSET,
+	MSG_HEADER_PROPERTY_START_OFFSET,
+	MSG_HEADER_XBAT_COUNT_OFFSET,
+	MSG_HEADER_XBAT_START_OFFSET,
+	MSG_L_BIG_BLOCK_MARK,
+	MSG_L_BIG_BLOCK_SIZE,
 	MSG_MIME_TYPES,
+	MSG_PREFIX_NAMEID,
+	MSG_PROP_CATEGORY_OFFSET,
+	MSG_PROP_NAME_SIZE_OFFSET,
+	MSG_S_BIG_BLOCK_MARK,
+	MSG_SECTOR_SIZE,
+	MSG_UNUSED_BLOCK,
 	RTF_COMPRESSED_MAGIC,
 	RTF_CRC_TABLE,
 	RTF_DICTIONARY,
@@ -150,14 +179,172 @@ export function readMicrosoftUUID(bytes: Uint8Array, offset: number): string {
 }
 
 /**
- * Reports whether a `DataView`'s first 8 bytes match the CFB magic signature.
+ * Checks whether bytes form a Compound File Binary holding Outlook MAPI storage or stream entries,
+ * and never throws.
  *
- * @param view - DataView to check
- * @returns True if the first 8 bytes match the CFB signature; false otherwise
+ * @remarks
+ * Verifies the 8-byte CFB header signature, the sector shift (`MSG_S_BIG_BLOCK_MARK` or
+ * `MSG_L_BIG_BLOCK_MARK`), the FAT and DIFAT bounds, and the directory sector chain starting at
+ * `propertyStart`, then requires a root directory entry and at least one MAPI storage or stream
+ * (`__properties_version1.0`, `__nameid_version1.0`, or `__substg1.0_XXXXXXXX`). Non-MAPI OLE2
+ * compound files, root-only CFB outputs, truncated headers, cyclic chains, and detached or resized
+ * buffers answer `false`.
+ *
+ * @param bytes - Bytes to inspect
+ * @returns True if `bytes` is a MAPI `.msg` compound file; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesMSG(new Uint8Array(8)) // false
+ * ```
  */
-export function isMSGFile(view: DataView): boolean {
-	if (view.byteLength < MSG_FILE_HEADER.length) return false
-	return MSG_FILE_HEADER.every((byte, index) => view.getUint8(index) === byte)
+export function matchesMSG(bytes: Uint8Array): boolean {
+	const result = attempt(() => {
+		bytes.at(0)
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		if (view.byteLength < MSG_SECTOR_SIZE) return false
+		if (!MSG_FILE_HEADER.every((byte, index) => view.getUint8(index) === byte)) return false
+
+		const sectorMark = view.getUint8(30)
+		if (sectorMark !== MSG_S_BIG_BLOCK_MARK && sectorMark !== MSG_L_BIG_BLOCK_MARK) return false
+		const bigBlockSize =
+			sectorMark === MSG_L_BIG_BLOCK_MARK ? MSG_L_BIG_BLOCK_SIZE : MSG_SECTOR_SIZE
+		const bigBlockLength = bigBlockSize / 4
+		const xBlockLength = bigBlockLength - 1
+		const totalSectors = Math.ceil(view.byteLength / MSG_SECTOR_SIZE)
+
+		const batCount = view.getInt32(MSG_HEADER_BAT_COUNT_OFFSET, true)
+		const propertyStart = view.getInt32(MSG_HEADER_PROPERTY_START_OFFSET, true)
+		const xbatStart = view.getInt32(MSG_HEADER_XBAT_START_OFFSET, true)
+		const xbatCount = view.getInt32(MSG_HEADER_XBAT_COUNT_OFFSET, true)
+
+		if (
+			batCount < 0 ||
+			batCount > totalSectors ||
+			propertyStart < 0 ||
+			propertyStart > totalSectors ||
+			xbatCount < 0 ||
+			xbatCount > totalSectors
+		) {
+			return false
+		}
+		if (xbatCount > 0 && (xbatStart < 0 || xbatStart >= totalSectors)) return false
+
+		const headerBatMax = (MSG_SECTOR_SIZE - MSG_HEADER_BAT_START_OFFSET) / 4
+		const headerBatCount = Math.min(batCount, headerBatMax)
+		const headerBat = Array.from({ length: headerBatCount }, (_, index) =>
+			view.getInt32(MSG_HEADER_BAT_START_OFFSET + index * 4, true),
+		)
+
+		const xbatSteps: Array<{ readonly next: number; readonly sectors: readonly number[] }> = []
+		const xbatVisited = new Set<number>()
+		while (xbatSteps.length < xbatCount) {
+			const i = xbatSteps.length
+			const nextSector = xbatSteps.at(-1)?.next ?? xbatStart
+			if (
+				nextSector < 0 ||
+				nextSector >= totalSectors ||
+				xbatVisited.has(nextSector) ||
+				xbatVisited.size >= totalSectors
+			) {
+				return false
+			}
+			xbatVisited.add(nextSector)
+			const blockOffset = (nextSector + 1) * bigBlockSize
+			if (blockOffset < 0 || blockOffset + bigBlockSize > view.byteLength) return false
+			const remaining = Math.max(0, batCount - headerBatCount - i * xBlockLength)
+			const toProcess = Math.min(remaining, xBlockLength)
+			const sectors: number[] = []
+			for (let j = 0; j < toProcess; j++) {
+				const sector = view.getInt32(blockOffset + j * 4, true)
+				if (sector === MSG_UNUSED_BLOCK || sector === MSG_END_OF_CHAIN) break
+				sectors.push(sector)
+			}
+			const next = view.getInt32(blockOffset + xBlockLength * 4, true)
+			xbatSteps.push({ next, sectors })
+			if (next === MSG_UNUSED_BLOCK || next === MSG_END_OF_CHAIN) break
+		}
+		const bat = [...headerBat, ...xbatSteps.flatMap((step) => step.sectors)]
+
+		const dirVisited = new Set<number>()
+		const dirSteps: Array<{
+			readonly next: number
+			readonly entries: ReadonlyArray<{ readonly category: number; readonly name: string }>
+		}> = []
+		while (true) {
+			const currentSector = dirSteps.at(-1)?.next ?? propertyStart
+			if (currentSector === MSG_END_OF_CHAIN) break
+			if (
+				currentSector < 0 ||
+				currentSector >= totalSectors ||
+				dirVisited.has(currentSector) ||
+				dirVisited.size >= totalSectors
+			) {
+				return false
+			}
+			dirVisited.add(currentSector)
+			const start = (currentSector + 1) * bigBlockSize
+			const entryCount = bigBlockSize / MSG_DIRECTORY_ENTRY_SIZE
+			const entries: Array<{ readonly category: number; readonly name: string }> = []
+			for (let i = 0; i < entryCount; i++) {
+				const offset = start + i * MSG_DIRECTORY_ENTRY_SIZE
+				if (offset < 0 || offset + MSG_DIRECTORY_ENTRY_SIZE > view.byteLength) break
+				const category = view.getUint8(offset + MSG_PROP_CATEGORY_OFFSET)
+				if (
+					category === MSG_CATEGORY_ROOT ||
+					category === MSG_CATEGORY_DIRECTORY ||
+					category === MSG_CATEGORY_DOCUMENT
+				) {
+					const nameBytes = view.getUint16(offset + MSG_PROP_NAME_SIZE_OFFSET, true)
+					const charCount =
+						nameBytes < 2 ? 0 : Math.min(Math.floor(nameBytes / 2) - 1, MSG_BURNER_NAME_MAX)
+					const name =
+						charCount === 0 ? '' : truncateAtNull(readUTF16String(view, offset, charCount))
+					entries.push({ category, name })
+				} else {
+					entries.push({ category, name: '' })
+				}
+			}
+			const fatBlock = Math.floor(currentSector / bigBlockLength)
+			const fatIndex = currentSector % bigBlockLength
+			const fatSector = bat[fatBlock]
+			if (fatSector === undefined) {
+				dirSteps.push({ next: MSG_END_OF_CHAIN, entries })
+				break
+			}
+			if (fatSector < 0 || fatSector >= totalSectors) return false
+			const fatOffset = (fatSector + 1) * bigBlockSize + 4 * fatIndex
+			if (fatOffset < 0 || fatOffset + 4 > view.byteLength) return false
+			dirSteps.push({ next: view.getInt32(fatOffset, true), entries })
+		}
+
+		const allEntries = dirSteps.flatMap((step) => step.entries)
+		const hasRoot = allEntries[0]?.category === MSG_CATEGORY_ROOT
+		if (!hasRoot) return false
+		return allEntries.some(
+			(entry) =>
+				(entry.category === MSG_CATEGORY_DIRECTORY || entry.category === MSG_CATEGORY_DOCUMENT) &&
+				(entry.name === '__properties_version1.0' ||
+					entry.name === MSG_PREFIX_NAMEID ||
+					/^__substg1\.0_[0-9A-Fa-f]{8}$/.test(entry.name)),
+		)
+	})
+	return result.success && result.value
+}
+
+/**
+ * Checks whether text or bytes parse as an RFC 5322 / MIME `.eml` message, and never throws.
+ *
+ * @param input - Raw text or bytes to inspect
+ * @returns True if `input` parses through `parseEML`; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesEML('From: alice@example.test\r\nSubject: Hi\r\n\r\nBody') // true
+ * ```
+ */
+export function matchesEML(input: string | Uint8Array): boolean {
+	return parseEML(input) !== undefined
 }
 
 // === RTF and Codepages
@@ -1414,6 +1601,139 @@ export function extractAddresses(value: string): readonly string[] {
 		const rendered = formatEmailAddress(name, address.slice(route + 1))
 		return rendered.length === 0 ? [] : [rendered]
 	})
+}
+
+/**
+ * Extracts one {@link EmailMessage} by walking a parsed {@link MIMEPart} tree for its text, HTML,
+ * and attachments.
+ *
+ * @remarks
+ * The walk reads the parts in document order. A multipart part with children contributes its
+ * children. A `multipart/*` part with no child contributes nothing, whatever its disposition, when
+ * its body holds a delimiter line for its `boundary`, because those lines enclose no content. Any
+ * other `multipart/*` part with no child whose disposition is not `attachment` reads as
+ * `text/plain` body text in its `charset`: it names no `boundary` (RFC 2045 § 5.2 recommends the
+ * `text/plain` default for an invalid `Content-Type`), or its body holds no delimiter line for its
+ * `boundary` (a recovery of this package, which no RFC rule defines). A `text/plain` or
+ * `text/html` part, or a part with no type, whose disposition is not `attachment` is body text,
+ * decoded in its `charset`; the texts of one type join in order. Every other part is one attachment
+ * carrying its transfer-decoded bytes, its lowercase type, and `id` when it carries a `Content-ID`,
+ * without its comments, angle brackets, and surrounding whitespace. A part
+ * {@link MIME_ENCLOSED_TYPES} lists is such an attachment, and the walk never descends into it,
+ * because its parts belong to the enclosed message. An attachment's name is the `filename`
+ * parameter, else the `name` parameter, else, for an enclosed message with a subject, that decoded
+ * subject with `.eml` appended, else {@link FALLBACK_ATTACHMENT_NAME}.
+ *
+ * @param part - Root MIMEPart from parseMIMEPart
+ * @returns Structured EmailMessage
+ * @throws {@link MSGError} with code `RANGE` when a body or a header value decodes from at least
+ * `HOST_MAX_STRING_LENGTH` bytes, or at least `HOST_MAX_UTF16_BYTES` bytes under a UTF-16 label, or
+ * a mailbox would format past `HOST_MAX_STRING_LENGTH` code units, or the `from`, `to`, `cc`, or
+ * `subject` value, an attachment's `content-id` value, or an enclosed message's `subject` value
+ * holds more than `MIME_MAX_HEADER_BYTES` code units, or a `multipart/*` part with no child
+ * carries a `boundary` parameter that long
+ *
+ * @example
+ * ```ts
+ * const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
+ * extractMessage(part).text // 'Body text'
+ * ```
+ */
+export function extractMessage(part: MIMEPart): EmailMessage {
+	const from = extractAddresses(part.headers.get('from')?.value ?? '').join(', ')
+	const to = extractAddresses(part.headers.get('to')?.value ?? '')
+	const cc = extractAddresses(part.headers.get('cc')?.value ?? '')
+
+	const rawDate = part.headers.get('date')?.value
+	const parsed = rawDate === undefined ? undefined : new Date(rawDate)
+	const date = parsed === undefined || isNaN(parsed.getTime()) ? undefined : parsed
+
+	const leaves = [part].flatMap(function scanLeaves(current: MIMEPart): readonly MIMEPart[] {
+		const type = (current.headers.get('content-type')?.value ?? '').toLowerCase()
+		return MIME_ENCLOSED_TYPES.includes(type) || current.parts.length === 0
+			? [current]
+			: current.parts.flatMap(scanLeaves)
+	})
+	const contents = leaves.map((leaf) => {
+		const contentType = leaf.headers.get('content-type')
+		const disposition = leaf.headers.get('content-disposition')
+		const declared = (contentType?.value ?? '').toLowerCase()
+		const mimeType = declared === '' ? 'text/plain' : declared
+		const encoding = leaf.headers.get('content-transfer-encoding')?.value ?? '7bit'
+		const attached = (disposition?.value ?? '').toLowerCase() === 'attachment'
+		const container = mimeType.startsWith('multipart/')
+		// A childless container whose body holds a delimiter line encloses no content.
+		if (
+			container &&
+			scanDelimiters(leaf.body, contentType?.params.get('boundary') ?? '').length > 0
+		) {
+			return { text: '', html: '', attachments: [] }
+		}
+		if (!attached && (container || mimeType === 'text/plain' || mimeType === 'text/html')) {
+			const text = decodeMIMEText(leaf.body, encoding, contentType?.params.get('charset'))
+			return mimeType === 'text/html'
+				? { text: '', html: text, attachments: [] }
+				: { text, html: '', attachments: [] }
+		}
+		// Only an enclosed part reaches this line with a child: the enclosed message's root.
+		const subject = decodeMIMEWords(leaf.parts[0]?.headers.get('subject')?.value ?? '')
+		const id = removeComments(leaf.headers.get('content-id')?.value ?? '')
+			.replace(/^<|>$/g, '')
+			.trim()
+		const attachment: EmailAttachment = {
+			name:
+				disposition?.params.get('filename') ??
+				contentType?.params.get('name') ??
+				(subject === '' ? FALLBACK_ATTACHMENT_NAME : `${subject}.eml`),
+			mimeType,
+			bytes: decodeMIMEEncoding(leaf.body, encoding),
+			...(id === '' ? {} : { id }),
+		}
+		return { text: '', html: '', attachments: [attachment] }
+	})
+
+	return {
+		from,
+		to,
+		cc,
+		subject: decodeMIMEWords(part.headers.get('subject')?.value ?? ''),
+		date,
+		text: contents.map((content) => content.text).join(''),
+		html: contents.map((content) => content.html).join(''),
+		attachments: contents.flatMap((content) => content.attachments),
+	}
+}
+
+/**
+ * Collects the root message of a parsed {@link MIMEPart} tree, then each message a part
+ * {@link MIME_ENCLOSED_TYPES} lists encloses, depth-first in document order, through
+ * {@link extractMessage}.
+ *
+ * @remarks
+ * An enclosed message's own enclosed messages follow it before its next sibling, so a message
+ * forwarded inside a forwarded message reads after the message that carries it. Each part is
+ * visited once by this walk and once by its own message's walk.
+ *
+ * @param root - Root MIMEPart from parseMIMEPart
+ * @returns The root message, then every enclosed message
+ * @throws {@link MSGError} with code `RANGE` when {@link extractMessage} throws it for one message
+ *
+ * @example
+ * ```ts
+ * const root = parseMIMEPart(
+ * 	new TextEncoder().encode('Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nHi'),
+ * )
+ * collectMessages(root).map((message) => message.subject) // ['', 'Inner']
+ * ```
+ */
+export function collectMessages(root: MIMEPart): readonly EmailMessage[] {
+	const enclosed = [root].flatMap(function scanMessages(part: MIMEPart): readonly MIMEPart[] {
+		const type = (part.headers.get('content-type')?.value ?? '').toLowerCase()
+		return part.parts.flatMap((child) =>
+			MIME_ENCLOSED_TYPES.includes(type) ? [child, ...scanMessages(child)] : scanMessages(child),
+		)
+	})
+	return [root, ...enclosed].map((part) => extractMessage(part))
 }
 
 // === Attachment Helpers

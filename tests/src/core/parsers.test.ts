@@ -1,15 +1,20 @@
 import type { MIMEPart } from '@src/core'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import {
 	EML_MAX_BYTES,
 	isMSGError,
 	MIME_MAX_DEPTH,
 	MIME_MAX_HEADER_BYTES,
+	MSG_FILE_HEADER,
 	parseContentId,
+	parseEML,
 	parseMIMEPart,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { asciiBytes, buildEml, buildNestedMultipart } from '../../setup.js'
+import { WORKSPACE_ROOT, readFixture } from '../../setupServer.js'
 
 // parsers.ts holds parseMIMEPart, the recursive bytes-to-MIMEPart coercion MSG.ts's
 // construction path composes. Full end-to-end parsing behavior lives in MSG.test.ts.
@@ -432,5 +437,94 @@ describe('parseMIMEPart', () => {
 		const thrown = captureError(() => parseMIMEPart(asciiBytes(`${opening}Subject: Deep\r\n\r\nx`)))
 		expect(isMSGError(thrown) && thrown.code).toBe('CYCLE')
 		expect(isMSGError(thrown) && thrown.context?.depth).toBe(MIME_MAX_DEPTH + 1)
+	})
+})
+
+describe('parseEML', () => {
+	const related = new Uint8Array(
+		readFileSync(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'related.eml')),
+	)
+
+	it('parses the real related.eml fixture into an EmailChain', () => {
+		const chain = parseEML(related)
+		expect(chain?.format).toBe('eml')
+		expect(chain?.messages).toHaveLength(1)
+		expect(chain?.messages[0]?.subject).toBe('Quarterly report')
+		expect(chain?.messages[0]?.from).toBe('Ada Lovelace <ada@example.test>')
+	})
+
+	it('parses multipart messages and enclosed RFC 822 messages from string or bytes', () => {
+		const enclosed = 'From: inner@example.test\r\nSubject: Inner\r\n\r\ninner text'
+		const eml =
+			'From: outer@example.test\r\nSubject: Outer\r\n' +
+			'Content-Type: multipart/mixed; boundary="B"\r\n\r\n' +
+			'--B\r\nContent-Type: text/plain\r\n\r\nouter text\r\n' +
+			`--B\r\nContent-Type: message/rfc822\r\n\r\n${enclosed}\r\n--B--`
+
+		const fromString = parseEML(eml)
+		const fromBytes = parseEML(asciiBytes(eml))
+		expect(fromString).toStrictEqual(fromBytes)
+		expect(fromString?.messages.map((message) => message.subject)).toEqual(['Outer', 'Inner'])
+	})
+
+	it('accepts header-only input and proofs via Message-ID or MIME-Version plus Content-Type', () => {
+		const byMessageId = parseEML('Subject: Status\r\nMessage-ID: <123@example.test>')
+		const byMime = parseEML('MIME-Version: 1.0 (mail)\r\nContent-Type: text/plain\r\n\r\nHello')
+		const folded = parseEML('From: Alice\r\n <alice@example.test>\r\nSubject: Folded\r\n\r\nBody')
+
+		expect(byMessageId?.messages[0]?.subject).toBe('Status')
+		expect(byMime?.messages[0]?.text).toBe('Hello')
+		expect(folded?.messages[0]?.from).toBe('Alice <alice@example.test>')
+	})
+
+	it('returns undefined for prose, HTTP, SSE, YAML, JSON, and non-email headers', () => {
+		expect(parseEML('From: Alice\nSubject: Hi')).toBeUndefined()
+		expect(parseEML('From: Alice\r\nSubject: Hi\r\n\r\nBody')).toBeUndefined()
+		expect(
+			parseEML('GET / HTTP/1.1\r\nHost: example.test\r\nFrom: a@example.test\r\n\r\n'),
+		).toBeUndefined()
+		expect(
+			parseEML(
+				'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\nok',
+			),
+		).toBeUndefined()
+		expect(
+			parseEML('Content-Type: application/json\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\n{}'),
+		).toBeUndefined()
+		expect(parseEML('event: message\ndata: {"a":1}\n\n')).toBeUndefined()
+		expect(parseEML('from: alice@example.test\nto:\n  - bob@example.test')).toBeUndefined()
+		expect(parseEML('{"from":"alice@example.test","subject":"Hi"}')).toBeUndefined()
+		expect(parseEML('From : alice@example.test\r\nSubject: Hi\r\n\r\nBody')).toBeUndefined()
+		expect(parseEML(' From: alice@example.test\r\nSubject: Hi\r\n\r\nBody')).toBeUndefined()
+		expect(parseEML('---')).toBeUndefined()
+		expect(parseEML('> quote')).toBeUndefined()
+	})
+
+	it('returns undefined for CFB bytes, NUL bytes, empty input, oversized blocks, and deep cycles', () => {
+		expect(parseEML(readFixture('test.msg'))).toBeUndefined()
+		expect(parseEML(Uint8Array.from(MSG_FILE_HEADER))).toBeUndefined()
+		expect(parseEML('')).toBeUndefined()
+		expect(parseEML(new Uint8Array(0))).toBeUndefined()
+		expect(parseEML('From: a@example.test\0\r\nSubject: Hi\r\n\r\nBody')).toBeUndefined()
+		expect(
+			parseEML(`From: a@example.test\r\nSubject: ${'x'.repeat(MIME_MAX_HEADER_BYTES)}\r\n\r\n`),
+		).toBeUndefined()
+		const deep =
+			'From: a@example.test\r\n' +
+			'Content-Type: message/rfc822\r\n\r\n'.repeat(MIME_MAX_DEPTH + 1) +
+			'Subject: Deep\r\n\r\nleaf'
+		expect(parseEML(deep)).toBeUndefined()
+	})
+
+	it('returns undefined for detached and resized out-of-bounds buffers without throwing', () => {
+		const detached = asciiBytes('From: a@example.test\r\nSubject: Hi\r\n\r\nBody')
+		structuredClone(detached.buffer, { transfer: [detached.buffer] })
+
+		const resizable = new ArrayBuffer(64, { maxByteLength: 64 })
+		const resizedView = new Uint8Array(resizable, 32, 32)
+		resizable.resize(8)
+
+		expect(parseEML(detached)).toBeUndefined()
+		expect(parseEML(resizedView)).toBeUndefined()
 	})
 })

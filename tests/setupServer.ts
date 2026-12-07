@@ -45,7 +45,7 @@ import {
 	extractMessage,
 	extractRTFHTML,
 	isMSGError,
-	isMSGFile,
+	matchesMSG,
 	parseMIMEPart,
 	renderMessageHTML,
 	renderMessageText,
@@ -645,12 +645,11 @@ export function collectMsgCases(): readonly MatrixCase[] {
 		(attachment) => attachment.embedded === true,
 	)
 	const innerBytes = outerMsg.attachment(innerIdx).bytes
-	const innerView = new DataView(innerBytes.buffer, innerBytes.byteOffset, innerBytes.byteLength)
 	cases.push({
 		label: 'property/embeddedInnerMsg',
 		subject: buildMsgSubject({ area: 'property', condition: 'embeddedInnerMsg' }),
 		observed: {
-			behavior: isMSGFile(innerView) ? 'nestedMsg' : 'other',
+			behavior: matchesMSG(innerBytes) ? 'nestedMsg' : 'other',
 			format: outerMsg.chain.format,
 			errorCode: 'clear',
 		},

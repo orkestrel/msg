@@ -184,7 +184,7 @@ It refuses transparent proxies, unbranded errors, and plain objects carrying the
 
 ### Helpers
 
-Pure, mostly-total leaves from [`helpers.ts`](../src/core/helpers.ts) — the CFB byte/string/UUID readers and magic check `MSG.ts` composes, the format sniffer, the MIME/text codecs `parsers.ts` and `shapers.ts` compose, the codepage and RTF readers `MSG.ts` and `shapers.ts` compose, and the HTML projections `compilers.ts` composes.
+Pure, mostly-total leaves from [`helpers.ts`](../src/core/helpers.ts) — the CFB byte/string/UUID readers and MAPI/EML detectors `MSG.ts` composes, the format sniffer, the MIME/text codecs and message extractors `parsers.ts` and `shapers.ts` compose, the codepage and RTF readers `MSG.ts` and `shapers.ts` compose, and the HTML projections `compilers.ts` composes.
 
 | Name                      | Kind     | Signature                                                                            | Summary                                                                                                                                                                                                                                      |
 | ------------------------- | -------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -202,7 +202,8 @@ Pure, mostly-total leaves from [`helpers.ts`](../src/core/helpers.ts) — the CF
 | `computeSectors`          | function | `(bytes: number, sectorSize: number) => number`                                      | Computes how many sectors of a given size hold a byte count, answering 0 for a count at or below zero.                                                                                                                                       |
 | `computePaddedLength`     | function | `(size: number, codepage: number \| undefined) => number`                            | Computes the byte length of an embedded message's property stream in its standalone burn: the stream with its 24-byte header widened to the top-level 32 bytes, plus one 16-byte `PidTagMessageCodepage` entry when a codepage is appended.  |
 | `compareCFBName`          | function | `(a: string, b: string) => number`                                                   | Orders two directory names as the compound file format requires, comparing by UTF-16 length first and then by uppercased code points.                                                                                                        |
-| `isMSGFile`               | function | `(view: DataView) => boolean`                                                        | Reports whether a `DataView`'s first 8 bytes match the CFB magic signature.                                                                                                                                                                  |
+| `matchesMSG`              | function | `(bytes: Uint8Array) => boolean`                                                     | Checks whether bytes form a Compound File Binary holding Outlook MAPI storage or stream entries, and never throws.                                                                                                                           |
+| `matchesEML`              | function | `(input: string \| Uint8Array) => boolean`                                           | Checks whether text or bytes parse as an RFC 5322 / MIME `.eml` message, and never throws.                                                                                                                                                   |
 | `resolveCodepage`         | function | `(codepage: number \| undefined) => string`                                          | Resolves the WHATWG Encoding Standard label a Windows codepage decodes under: its `MSG_CODEPAGES` label when the host's `TextDecoder` supports that label, and `FALLBACK_CHARSET` for an absent, unmapped, or unsupported codepage.          |
 | `resolveCharset`          | function | `(charset: number, codepage: number) => number`                                      | Resolves the Windows codepage the text of an RTF font with a `\fcharsetN` charset decodes in, answering the document's default codepage for the default charset (`1`) and for every charset no Windows codepage serves.                      |
 | `decompressRTF`           | function | `(bytes: Uint8Array) => Uint8Array \| undefined`                                     | Decompresses a `PidTagRtfCompressed` body into its RTF bytes as MS-OXRTFCP reads it, answering `undefined` for a body that is not well formed or whose `RAWSIZE` passes `RTF_MAX_BYTES`, and never throws.                                   |
@@ -225,6 +226,8 @@ Pure, mostly-total leaves from [`helpers.ts`](../src/core/helpers.ts) — the CF
 | `messageToHTML`           | function | `(message: EmailMessage) => HTMLDocument`                                            | Projects a message's body onto an `@orkestrel/html` document: the parsed `html` body when it is non-empty, else one `pre` element holding the `text` body, else an empty document.                                                           |
 | `scanContentIds`          | function | `(document: HTMLDocument) => ReadonlySet<string>`                                    | Scans a document for the `Content-ID` values its `img` elements reference through a `cid:` `src` URL.                                                                                                                                        |
 | `rewriteImageSources`     | function | `(document: HTMLDocument, sources: ReadonlyMap<string, string>) => HTMLDocument`     | Rewrites the `src` attributes of a document: removes every `src` from every element and gives one back only to an `img` whose `cid:` id has a URL in `sources`.                                                                              |
+| `extractMessage`          | function | `(part: MIMEPart) => EmailMessage`                                                   | Extracts one `EmailMessage` by walking a parsed `MIMEPart` tree for its text, HTML, and attachments.                                                                                                                                         |
+| `collectMessages`         | function | `(root: MIMEPart) => readonly EmailMessage[]`                                        | Collects the root message of a parsed `MIMEPart` tree, then each message a part `MIME_ENCLOSED_TYPES` lists encloses, depth-first in document order, through `extractMessage`.                                                               |
 
 ```ts
 import {
@@ -236,7 +239,8 @@ import {
 	roundUpToMultiple,
 	computeSectors,
 	compareCFBName,
-	isMSGFile,
+	matchesMSG,
+	matchesEML,
 	resolveCodepage,
 	resolveCharset,
 	decompressRTF,
@@ -260,6 +264,9 @@ import {
 	formatEmailAddress,
 	extractAddresses,
 	inferExtension,
+	extractMessage,
+	collectMessages,
+	parseMIMEPart,
 } from '@orkestrel/msg'
 
 truncateAtNull('abc\0def') // 'abc'
@@ -267,7 +274,8 @@ toHexLower(255, 4) // '00ff'
 roundUpToMultiple(10, 8) // 16
 computeSectors(100, 64) // 2
 compareCFBName('a', 'b') // negative
-isMSGFile(new DataView(new Uint8Array(8).buffer)) // false — no CFB magic
+matchesMSG(new Uint8Array(8)) // false — shorter than one CFB sector
+matchesEML('From: alice@example.test\r\nSubject: Hi\r\n\r\nBody') // true
 resolveCodepage(1251) // 'windows-1251'
 resolveCodepage(undefined) // 'windows-1252'
 resolveCharset(204, 1252) // 1251
@@ -301,34 +309,6 @@ decodePercentEncoding('r%C3%A9sum%C3%A9') // the UTF-8 bytes of 'résumé'
 extractMIMEHeader("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf").params.get('filename') // 'résumé.pdf'
 extractMIMEHeaders('Subject: Minutes; draft two').get('subject')?.value // 'Minutes; draft two'
 extractAddresses('Team <team@example.test>, "Roe, Rick" <rick@example.test>') // ['Team <team@example.test>', 'Roe, Rick <rick@example.test>']
-```
-
-### Shapers
-
-The value shapers from [`shapers.ts`](../src/core/shapers.ts) build a finished value out of an already-parsed source. `burnCFB` compiles a flat readonly entry graph into a standalone binary, without mutating the caller's descriptors. `extractMessage` and `extractMessageFromMSG` project a parsed MIME tree or a parsed MSG field tree into an `EmailMessage`, and `collectMessages` projects a MIME tree into the root message and each message it encloses. A `multipart/*` part with no child contributes nothing, whatever its disposition, when its body holds a delimiter line for its `boundary`, because those lines enclose no content. Any other `multipart/*` part with no child whose disposition is not `attachment` reads as `text/plain` body text in its `charset`: it names no `boundary` (RFC 2045 § 5.2 recommends the `text/plain` default for an invalid `Content-Type`), or its body holds no delimiter line for its `boundary` (a recovery of this package, which no RFC rule defines). `extractMessageFromMSG` reads `html` from the string `PidTagHtml` (`bodyHTML`) first, then from the binary `PidTagHtml` decoded in the label `resolveCodepage` gives for `internetCodepage`, then from the HTML `extractRTFHTML` recovers from the decompressed `PidTagRtfCompressed`, and answers `''` when none of them yields one. `extractMessage` and `MSG` give each attachment a `Uint8Array` that fills its own `ArrayBuffer`, which no other attachment and no input shares, and `extractMessageFromMSG` passes on the bytes its source's `attachment` call returns.
-
-| Name                    | Kind     | Signature                                            | Summary                                                                                                                                                                                |
-| ----------------------- | -------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `burnCFB`               | function | `(entries: readonly MSGBurnerEntry[]) => Uint8Array` | Reconstitutes a valid CFB (Compound Binary File) binary from a flat list of `MSGBurnerEntry` descriptors — root storage at index 0, its children reachable through `children` indices. |
-| `extractMessageFromMSG` | function | `(reader: MSGSourceInterface) => EmailMessage`       | Extracts one `EmailMessage` from the field data and attachments of a parsed MSG source; a corrupt attachment is skipped rather than fatal.                                             |
-| `extractMessage`        | function | `(part: MIMEPart) => EmailMessage`                   | Extracts one `EmailMessage` by walking a parsed `MIMEPart` tree for its text, HTML, and attachments.                                                                                   |
-| `collectMessages`       | function | `(root: MIMEPart) => readonly EmailMessage[]`        | Collects the root message of a parsed `MIMEPart` tree, then each message a part `MIME_ENCLOSED_TYPES` lists encloses, depth-first in document order, through `extractMessage`.         |
-
-```ts
-import {
-	burnCFB,
-	collectMessages,
-	extractMessage,
-	extractMessageFromMSG,
-	MSG_CATEGORY_ROOT,
-	parseMIMEPart,
-} from '@orkestrel/msg'
-import type { MSGAttachment, MSGBurnerEntry, MSGFieldData } from '@orkestrel/msg'
-
-const entries: readonly MSGBurnerEntry[] = [
-	{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0 },
-]
-burnCFB(entries) // Uint8Array — a standalone CFB binary
 
 const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 extractMessage(part) // EmailMessage — { from: '', to: [], subject: 'Hi', text: 'Body text', ... }
@@ -337,6 +317,25 @@ const forwarded = parseMIMEPart(
 	new TextEncoder().encode('Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nHi'),
 )
 collectMessages(forwarded).map((message) => message.subject) // ['', 'Inner']
+```
+
+### Shapers
+
+The value shapers from [`shapers.ts`](../src/core/shapers.ts) build a finished value out of an already-parsed source. `burnCFB` compiles a flat readonly entry graph into a standalone binary, without mutating the caller's descriptors. `extractMessageFromMSG` projects a parsed MSG field tree into an `EmailMessage`. `extractMessage` and `collectMessages` in [`helpers.ts`](../src/core/helpers.ts) project a parsed MIME tree into an `EmailMessage` or a chain of messages: a `multipart/*` part with no child contributes nothing, whatever its disposition, when its body holds a delimiter line for its `boundary`, because those lines enclose no content, and any other `multipart/*` part with no child whose disposition is not `attachment` reads as `text/plain` body text in its `charset` (it names no `boundary` per RFC 2045 § 5.2, or its body holds no delimiter line for its `boundary`). `extractMessageFromMSG` reads `html` from the string `PidTagHtml` (`bodyHTML`) first, then from the binary `PidTagHtml` decoded in the label `resolveCodepage` gives for `internetCodepage`, then from the HTML `extractRTFHTML` recovers from the decompressed `PidTagRtfCompressed`, and answers `''` when none of them yields one. `extractMessage` and `MSG` give each attachment a `Uint8Array` that fills its own `ArrayBuffer`, which no other attachment and no input shares, and `extractMessageFromMSG` passes on the bytes its source's `attachment` call returns.
+
+| Name                    | Kind     | Signature                                            | Summary                                                                                                                                                                                |
+| ----------------------- | -------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `burnCFB`               | function | `(entries: readonly MSGBurnerEntry[]) => Uint8Array` | Reconstitutes a valid CFB (Compound Binary File) binary from a flat list of `MSGBurnerEntry` descriptors — root storage at index 0, its children reachable through `children` indices. |
+| `extractMessageFromMSG` | function | `(reader: MSGSourceInterface) => EmailMessage`       | Extracts one `EmailMessage` from the field data and attachments of a parsed MSG source; a corrupt attachment is skipped rather than fatal.                                             |
+
+```ts
+import { burnCFB, extractMessageFromMSG, MSG_CATEGORY_ROOT } from '@orkestrel/msg'
+import type { MSGAttachment, MSGBurnerEntry, MSGFieldData } from '@orkestrel/msg'
+
+const entries: readonly MSGBurnerEntry[] = [
+	{ name: 'Root Entry', category: MSG_CATEGORY_ROOT, length: 0 },
+]
+burnCFB(entries) // Uint8Array — a standalone CFB binary
 
 const fields: MSGFieldData = { category: 'msg', subject: 'Hi' }
 extractMessageFromMSG({
@@ -399,18 +398,21 @@ renderMessageText({ ...message, html: '', text: 'Line one\r\nLine two' }) // 'Li
 
 MIME-tree parsing from [`parsers.ts`](../src/core/parsers.ts) — the recursive coercion from raw bytes to a typed tree, built on `helpers.ts`'s header parser — and the `cid:` URL coercion the HTML layer reads ids through. Every part's `body` is a view over the input bytes, or over the decoded body of a `base64` or `quoted-printable` enclosed message for the parts inside it, so an 8bit or binary part keeps its exact bytes.
 
-| Name             | Kind     | Signature                                         | Summary                                                                                                                          |
-| ---------------- | -------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `parseMIMEPart`  | function | `(bytes: Uint8Array, depth?: number) => MIMEPart` | Parses the bytes of an RFC 5322 / MIME message or part into a `MIMEPart` tree, throwing past `MIME_MAX_DEPTH` levels of nesting. |
-| `parseContentId` | function | `(value: string) => string \| undefined`          | Parses the `Content-ID` a `cid:` URL names (RFC 2392), answering `undefined` for any other value.                                |
+| Name             | Kind     | Signature                                                  | Summary                                                                                                                                       |
+| ---------------- | -------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `parseMIMEPart`  | function | `(bytes: Uint8Array, depth?: number) => MIMEPart`          | Parses the bytes of an RFC 5322 / MIME message or part into a `MIMEPart` tree, throwing past `MIME_MAX_DEPTH` levels of nesting.              |
+| `parseEML`       | function | `(input: string \| Uint8Array) => EmailChain \| undefined` | Parses RFC 5322 / MIME text or bytes into an `EmailChain`, answering `undefined` when the input is not a recognized email and never throwing. |
+| `parseContentId` | function | `(value: string) => string \| undefined`                   | Parses the `Content-ID` a `cid:` URL names (RFC 2392), answering `undefined` for any other value.                                             |
 
 ```ts
-import { parseMIMEPart } from '@orkestrel/msg'
+import { parseEML, parseMIMEPart } from '@orkestrel/msg'
 
 const part = parseMIMEPart(new TextEncoder().encode('Subject: Hi\r\n\r\nBody text'))
 part.headers.get('subject')?.value // 'Hi'
 part.body // Uint8Array — the bytes of 'Body text'
 part.parts // []
+
+parseEML('From: alice@example.test\r\nSubject: Hi\r\n\r\nBody')?.format // 'eml'
 ```
 
 ### Validators
@@ -618,7 +620,7 @@ renderMarkdown(htmlToMarkdown(messageToHTML(newsletter)))
 
 ## Round-trip semantics
 
-`burn()` and `burnCFB` are reconstitution, not byte-identity: for a parsed `.msg` `msg`, re-parsing `msg.burn()` yields an equivalent parsed model (`new MSG(msg.burn()).fields` matches `msg.fields` in every member but the directory indices `entry` and `folder`, and `isMSGFile` passes on the rebuilt bytes), while the rebuilt binary need not be byte-identical to the original file. Sector padding, directory ordering, and unused-space contents can differ; only the parsed shape and CFB validity round-trip.
+`burn()` and `burnCFB` are reconstitution, not byte-identity: for a parsed `.msg` `msg`, re-parsing `msg.burn()` yields an equivalent parsed model (`new MSG(msg.burn()).fields` matches `msg.fields` in every member but the directory indices `entry` and `folder`, and `matchesMSG` passes on the rebuilt bytes), while the rebuilt binary need not be byte-identical to the original file. Sector padding, directory ordering, and unused-space contents can differ; only the parsed shape and CFB validity round-trip.
 
 ## Embedded vs. top-level burn
 
@@ -634,9 +636,9 @@ A caller extracting an embedded `.msg` attachment and burning it standalone goes
 - [`tests/guides.test.ts`](../tests/guides.test.ts) — the `## Surface` ↔ `src/core` bijection (value and type exports), the `MSGInterface` ↔ `MSG` method bijection, and the equality gate: every `Summary` cell against its declaration's description paragraph, the titled `Parse an email file and read its format` fence against the `@example` block of that title (pinned so the titled pair cannot be retired silently), and the README pitch against this guide's tagline. It also runs the flagship fences and asserts the values their comments claim.
 - [`tests/src/core/MSG.test.ts`](../tests/src/core/MSG.test.ts) — construction (`.eml` / `.msg` / malformed input), `chain`, `fields`, `attachment`, `burn`, the embedded-`.msg` extraction path and the codepage its standalone burn carries, hidden and identified attachments, the codepage a `PT_STRING8` value decodes in, named properties, the order in which repeated property records and value streams key a field, the `html` source order of a `.msg` input, the sector ownership refusals, the `CYCLE` refusal of a directory entry reached twice, the child order, the `RANGE` refusal of a detached or resized input, and the attachment ownership and size multiples.
 - [`tests/src/core/factories.test.ts`](../tests/src/core/factories.test.ts) — `createMSG`'s `Result` contract (`Success`/`Failure`, with parse failures surfaced as `Failure<MSGError>` rather than thrown).
-- [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — `parseMIMEPart`: byte-exact bodies, RFC 2046 delimiter lines, header charsets, enclosed messages, the `RANGE` refusals of a bad depth, an input past `EML_MAX_BYTES`, and a header block past `MIME_MAX_HEADER_BYTES`, and `MIME_MAX_DEPTH` cycle guarding; and `parseContentId`.
-- [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — the CFB byte/string/UUID readers, the MIME/text codecs, the codepage readers (`resolveCodepage`, `resolveCharset`), the RTF readers (`decompressRTF`, `extractRTFHTML`), and the HTML projections (`messageToHTML`, `scanContentIds`, `rewriteImageSources`).
-- [`tests/src/core/shapers.test.ts`](../tests/src/core/shapers.test.ts) — `burnCFB` validity, mini-stream/FAT/DIFAT boundaries, red-black directory ordering, cycle/name/stream-size limits, and real-parser round trips; `extractMessage`, `collectMessages`, and `extractMessageFromMSG`.
+- [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — `parseMIMEPart`: byte-exact bodies, RFC 2046 delimiter lines, header charsets, enclosed messages, the `RANGE` refusals of a bad depth, an input past `EML_MAX_BYTES`, and a header block past `MIME_MAX_HEADER_BYTES`, and `MIME_MAX_DEPTH` cycle guarding; `parseEML`; and `parseContentId`.
+- [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — the CFB byte/string/UUID readers, `matchesMSG` and `matchesEML`, the MIME/text codecs and message extractors (`extractMessage`, `collectMessages`), the codepage readers (`resolveCodepage`, `resolveCharset`), the RTF readers (`decompressRTF`, `extractRTFHTML`), and the HTML projections (`messageToHTML`, `scanContentIds`, `rewriteImageSources`).
+- [`tests/src/core/shapers.test.ts`](../tests/src/core/shapers.test.ts) — `burnCFB` validity, mini-stream/FAT/DIFAT boundaries, red-black directory ordering, cycle/name/stream-size limits, and real-parser round trips; and `extractMessageFromMSG`.
 - [`tests/src/core/compilers.test.ts`](../tests/src/core/compilers.test.ts) — `renderMessageHTML` and `renderMessageText`: the handler contract, the widened attributes and schemes, and the sanitize floor.
 - [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts) — a `multipart/related` message parsed from the `tests/fixtures/related.eml` fixture and rendered through both HTML doors; the untrusted-input census, which drives every public call over 20,000 seeded mutations of the `.msg` and `.eml` fixtures in every input form and asserts that each call returns or refuses with `MSGError`, that `burn()` and every listed `attachment(index)` return on each constructed `.msg` instance, and that every call both returns and refuses; the inputs at `MIME_MAX_HEADER_BYTES` and `RTF_MAX_BYTES`, each read whole at its bound, with one byte past it refused with `RANGE` or, for an RTF body, answered `undefined`; and a `.msg` string stream at `HOST_MAX_STRING_LENGTH` and a `.msg` Unicode stream and an `.eml` `utf-16le` body at `HOST_MAX_UTF16_BYTES`, each read whole one code unit under its bound and refused with `RANGE` at it.
 - [`tests/src/core/integration.bench.ts`](../tests/src/core/integration.bench.ts) — the cost census's family of embedded messages, run through `npm run test:bench`: every public call grows within 4 times one plus its round spread at each fourfold step from 512 to 8192 embedded messages and under each pointer rule of the census, and an `attachment(index)` read stays within twice its reading at 512.
