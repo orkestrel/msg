@@ -75,22 +75,22 @@
 		"test:setup": "vitest run --config vite.config.ts --no-cache --project setup"
 	},
 	"dependencies": {
-		"@orkestrel/codec": "^0.0.17",
-		"@orkestrel/contract": "^0.0.29",
-		"@orkestrel/html": "^0.0.25"
+		"@orkestrel/codec": "^0.0.18",
+		"@orkestrel/contract": "^0.0.30",
+		"@orkestrel/html": "^0.0.26"
 	},
 	"devDependencies": {
-		"@microsoft/api-extractor": "^7.60.2",
-		"@orkestrel/guide": "^0.0.37",
-		"@orkestrel/markdown": "^0.0.27",
-		"@orkestrel/probe": "^0.0.35",
+		"@microsoft/api-extractor": "^7.61.0",
+		"@orkestrel/guide": "^0.0.38",
+		"@orkestrel/markdown": "^0.0.28",
+		"@orkestrel/probe": "^0.0.36",
 		"@orkestrel/scaffold": "^0.0.162",
-		"@orkestrel/test": "^0.0.56",
-		"@types/node": "^26.6.11",
+		"@orkestrel/test": "^0.0.57",
+		"@types/node": "^26.6.12",
 		"oxfmt": "^0.82.0",
 		"oxlint": "^1.96.0",
 		"typescript": "^7.0.2",
-		"vite": "^8.4.1",
+		"vite": "^8.4.2",
 		"vitest": "^5.1.2"
 	},
 	"engines": {
