@@ -84,7 +84,7 @@
 		"@orkestrel/guide": "^0.0.37",
 		"@orkestrel/markdown": "^0.0.27",
 		"@orkestrel/probe": "^0.0.35",
-		"@orkestrel/scaffold": "^0.0.158",
+		"@orkestrel/scaffold": "^0.0.162",
 		"@orkestrel/test": "^0.0.56",
 		"@types/node": "^26.6.11",
 		"oxfmt": "^0.82.0",
