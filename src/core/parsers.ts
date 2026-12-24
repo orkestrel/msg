@@ -1,7 +1,7 @@
 import type { EmailChain, MIMEPart } from './types.js'
 import { isUTF8 } from '@orkestrel/codec'
 import { attempt, isSafeInteger, isString } from '@orkestrel/contract'
-import { lowercaseASCII, sanitizeURL } from '@orkestrel/html'
+import { decodeEntities, lowercaseASCII, sanitizeURL } from '@orkestrel/html'
 import { MSGError } from './errors.js'
 import {
 	EML_MAX_BYTES,
@@ -30,8 +30,8 @@ import {
  *
  * @remarks
  * The value passes through `sanitizeURL` from `@orkestrel/html` with `cid` as the one allowed
- * scheme, which decodes character references and strips whitespace and control characters, so
- * `c&#105;d:` and ` cid:` read as `cid:`. The scheme matches in any ASCII case. The text after
+ * scheme and then `decodeEntities` from `@orkestrel/html`, so `c&#105;d:` and ` cid:` read as
+ * `cid:`. The scheme matches in any ASCII case. The text after
  * `cid:` is percent-decoded through {@link decodePercentEncoding} and its bytes decode as UTF-8.
  * A relative URL, another scheme, an empty id, and an id whose bytes are not strict UTF-8 answer
  * `undefined`.
@@ -49,8 +49,10 @@ import {
  */
 export function parseContentId(value: string): string | undefined {
 	const url = sanitizeURL(value, ['cid'])
-	if (lowercaseASCII(url.slice(0, 4)) !== 'cid:' || url.length === 4) return undefined
-	const bytes = decodePercentEncoding(url.slice(4))
+	if (url === '') return undefined
+	const decoded = decodeEntities(url)
+	if (lowercaseASCII(decoded.slice(0, 4)) !== 'cid:' || decoded.length === 4) return undefined
+	const bytes = decodePercentEncoding(decoded.slice(4))
 	return isUTF8(bytes) ? decodeText(bytes, 'utf-8') : undefined
 }
 
